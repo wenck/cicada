@@ -406,7 +406,14 @@ struct OnboardingView: View {
 
     @ViewBuilder private var header: some View {
         if step == Self.done {
-            BrandMark(size: 34)
+            HStack {
+                BrandMark(size: 34)
+                Spacer()
+                Button(L("关闭")) { onFinish() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Palette.secondary)
+            }
         } else {
             HStack(alignment: .top, spacing: 14) {
                 BrandMark(size: 34)
@@ -425,6 +432,12 @@ struct OnboardingView: View {
                 .padding(.top, 8)
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(L("第 \(step) 步，共 \(Self.steps) 步：\(stepNames[step - 1])"))
+
+                Button(L("跳过")) { onFinish() }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Palette.secondary)
+                    .padding(.top, 4)
             }
         }
     }

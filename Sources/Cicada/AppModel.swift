@@ -2754,11 +2754,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUs
         }
         pollTimer = poll
         RunLoop.main.add(poll, forMode: .common)
-        if !UserDefaults.standard.bool(forKey: "onboarded") {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
-                MainActor.assumeIsolated { self?.showOnboarding() }
-            }
-        } else if !Self.launchedAsLoginItem {
+        UserDefaults.standard.register(defaults: ["onboarded": true])
+        if !Self.launchedAsLoginItem {
             // Opened by hand (Finder, Launchpad, Spotlight): show something, like the Dock icon does.
             showMainWindow()
         }
