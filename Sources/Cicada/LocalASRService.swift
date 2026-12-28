@@ -64,8 +64,14 @@ import Foundation
     private func wantedPort(_ c: AIConfig) -> Int? {
         guard let base = c.hearBase, let host = base.host, AIProvider.isLocal(host), let port = base.port
         else { return nil }
-        guard FileManager.default.fileExists(atPath: (modelDir as NSString).appendingPathComponent("config.json")) else {
-            debugLog("local-asr: model not found in \(modelDir)")
+        // config.json alone is not proof: a half-copied directory would start a daemon that 500s
+        // every request. The daemon checks the same files and exits, so the two agree.
+        let needed = ["config.json", "model.safetensors", "tokenizer_config.json"]
+        let missing = needed.filter {
+            !FileManager.default.fileExists(atPath: (modelDir as NSString).appendingPathComponent($0))
+        }
+        guard missing.isEmpty else {
+            debugLog("local-asr: model incomplete in \(modelDir): missing \(missing.joined(separator: ", "))")
             return nil
         }
         guard scriptPath != nil else {
@@ -93,6 +99,19 @@ import Foundation
             return json?["service"] as? String == "cicada-local-asr" ? .ours : .foreign
         } catch {
             return .none
+        }
+    }
+
+    /// Transcription stopped: the weights are no longer needed. The process stays, so the next
+    /// meeting's first request loads the model again.
+    func unload() {
+        guard let port = registeredPort else { return }
+        Task {
+            guard let url = URL(string: "http://127.0.0.1:\(port)/unload") else { return }
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.timeoutInterval = 5
+            _ = try? await URLSession.shared.data(for: req)
         }
     }
 

@@ -813,6 +813,7 @@ final class AppModel: ObservableObject {
         diagnostics.end()
         stopRoomSide()
         listen.stop()
+        LocalASRService.shared.unload()
         listen.router.setRecording(nil)
         roomListen.router.setRecording(nil)
         speak.setRecording(nil)
