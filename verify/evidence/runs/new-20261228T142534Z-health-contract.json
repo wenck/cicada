@@ -1,0 +1,53 @@
+{
+ "errors": {
+  "empty_status": 200,
+  "exit_code": -15,
+  "infer_fail_status": 500,
+  "pid": 1492,
+  "port": 53413,
+  "port_free_after_exit": true,
+  "silent_status": 200,
+  "target": "new"
+ },
+ "health_fast": {
+  "exit_code": -15,
+  "health_ms_max": 10.01,
+  "health_ms_median": 7.83,
+  "inference_seconds": 3.16,
+  "pid": 1375,
+  "port": 53375,
+  "port_free_after_exit": true,
+  "target": "new"
+ },
+ "health_shape": {
+  "exit_code": -15,
+  "loaded_after": true,
+  "loaded_before": false,
+  "pid": 1345,
+  "port": 53360,
+  "port_free_after_exit": true,
+  "target": "new"
+ },
+ "owners": {
+  "exit_code": -15,
+  "pid": 1365,
+  "pid_added_then_removed": 1341,
+  "port": 53367,
+  "port_free_after_exit": true,
+  "target": "new"
+ },
+ "unload": {
+  "exit_code": -15,
+  "pid": 1429,
+  "port": 53400,
+  "port_free_after_exit": true,
+  "target": "new",
+  "unload_body": {
+   "loaded": true,
+   "pending": true,
+   "status": "ok"
+  },
+  "unload_ms": 20.39,
+  "unload_status": 200
+ }
+}

@@ -1,0 +1,101 @@
+{
+ "audio": {
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/contract-clip.wav",
+  "sha256": "5eda3ecf7157cade849af911d3ad91b0b997f21ba6319bc21c2b64413ef44309"
+ },
+ "commands": [
+  "python3 -c 20 sequential GET /health during one transcription",
+  "curl -X POST http://127.0.0.1:52621/unload"
+ ],
+ "commit": "741236efcffb44cb022bdb3a414cfb32dcee841c",
+ "daemon_files": [
+  "tools/local_asr_service.py",
+  "tools/asr_service/__init__.py",
+  "tools/asr_service/app.py",
+  "tools/asr_service/language.py",
+  "tools/asr_service/model_files.py",
+  "tools/asr_service/model_manager.py",
+  "tools/asr_service/owners.py",
+  "tools/asr_service/vocabulary.py"
+ ],
+ "daemon_sha256": "9e8cfa366c24bf1948ef9243fb24026d90aec6979ef89bffc14713f40c39263e",
+ "dirty": true,
+ "entry": "tools/local_asr_service.py",
+ "entry_sha256": "4b7fc048518f8f119ad09a4fd7755f67868dfdc023975958d80f8dadff567125",
+ "finished_at": "2026-12-28T14:17:18.087048+00:00",
+ "host": {
+  "machine": "arm64",
+  "python": "3.12.2",
+  "system": "macOS-15.8.6-arm64-arm-64bit"
+ },
+ "kind": "contract",
+ "model": {
+  "dir": "/Users/wendic/.cache/asr_models/qwen3-asr-0.6b-4bit",
+  "files": {
+   "config.json": {
+    "exists": true,
+    "sha256": "923618cf5ca452fda0253a6be5c1a17f94a2e4851d3b98beb45848565587bd72",
+    "size": 7187
+   },
+   "model.safetensors": {
+    "exists": true,
+    "sha256": "70c7e67e588062adce4f10796e47ad42ead51c6671eda61a0987eae38ca95ddf",
+    "size": 708236945
+   },
+   "tokenizer_config.json": {
+    "exists": true,
+    "sha256": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
+    "size": 12487
+   }
+  }
+ },
+ "numbers": {
+  "health_ms_max": 3.64,
+  "health_ms_median": 2.84,
+  "health_samples": [
+   3.64,
+   3.18,
+   3.38,
+   2.78,
+   2.28,
+   2.77,
+   2.81,
+   2.5,
+   2.82,
+   3.06,
+   2.57,
+   2.83,
+   2.95,
+   2.96,
+   2.86,
+   2.85,
+   1.91,
+   2.83,
+   2.88,
+   3.11
+  ],
+  "inference_seconds": 0.74,
+  "loaded_after_unload": false,
+  "rss_after_unload_kb": 8960,
+  "rss_before_unload_kb": 8960,
+  "unload_ms": 61.72,
+  "unload_status": 200
+ },
+ "port": 52621,
+ "reference": {
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/reference-20261119-141142-180s.txt",
+  "sha256": "c3d4d2d54346014b1566692a5422b389df3715896cc85129b54a451432959bbb"
+ },
+ "scoring": {
+  "path": "/Users/wendic/cicada-refactor/verify/tools/cer_slice.py",
+  "sha256": "b3bdb9e918ade1cfae4b47aec1081bcdfe6967d4b954564de968651fd87ccb3a"
+ },
+ "side": "new",
+ "started_at": "2026-12-28T14:17:10.527111+00:00",
+ "transcript": {
+  "chars": 227,
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/runs/new-20261228T141710Z-contract.json",
+  "sha256": "fcc1a2f695172ee7bd5eed6d02bf429c09b73c4dc6c9a0d64aa25da6d3f68587"
+ },
+ "tree": "/Users/wendic/cicada-refactor"
+}

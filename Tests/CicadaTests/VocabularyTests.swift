@@ -68,6 +68,71 @@ import Testing
         #expect(v.terms.count == 1)
     }
 
+    private func filled(_ v: Vocabulary) {
+        let lines = (0..<Vocabulary.limit).map { "Term\($0)" }.joined(separator: "\n")
+        #expect(v.importText(lines).added == Vocabulary.limit)
+        #expect(v.terms.count == Vocabulary.limit)
+    }
+
+    @Test func fullListEvictsTheLeastRecentlyUsedTerm() {
+        let v = Vocabulary(url: nil)
+        filled(v)
+        // Term0 was used recently; every other term never was. The eviction must go by `used`,
+        // not by position, so Term0 stays and the oldest untouched term goes.
+        v.used("Term0", at: Date(timeIntervalSince1970: 100))
+        let r = v.importText("Newcomer")
+        #expect(r == .init(added: 1, updated: 0, skipped: []))
+        #expect(v.terms.count == Vocabulary.limit)
+        #expect(v.terms.contains { $0.word == "Newcomer" })
+        #expect(v.terms.contains { $0.word == "Term0" })
+        #expect(!v.terms.contains { $0.word == "Term1" })
+        #expect(v.promptLines().count == Vocabulary.limit)
+    }
+
+    @Test func overCapFileKeepsItsMostRecentlyUsedTerms() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("vocab-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        // 380 terms, the last 300 used most recently; the first 80 never used recently enough.
+        let saved = (0..<380).map {
+            Vocabulary.Term(word: "Term\($0)", heard: [], source: "user",
+                            used: Date(timeIntervalSince1970: Double($0)))
+        }
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(saved).write(to: url)
+        let v = Vocabulary(url: url)
+        #expect(v.terms.count == Vocabulary.limit)
+        #expect(Set(v.terms.map(\.word)) == Set((80..<380).map { "Term\($0)" }))
+        #expect(v.promptLines().count == Vocabulary.limit)
+        // The trimmed list is written back, so a second load does not trim again.
+        #expect(Vocabulary(url: url).terms.count == Vocabulary.limit)
+    }
+
+    @Test func previewMatchesImportOnAFullList() {
+        let v = Vocabulary(url: nil)
+        filled(v)
+        let text = "Term0 = 特零\nNewcomer\n" + String(repeating: "长", count: 41)
+        let preview = v.preview(text)
+        #expect(preview == .init(added: 1, updated: 1, skipped: [3]))
+        let imported = v.importText(text)
+        #expect(imported == preview)
+        #expect(v.terms.count == Vocabulary.limit)
+        #expect(v.terms.contains { $0.word == "Newcomer" })
+    }
+
+    @Test func insertAtCapKeepsTheUndoneTermAndTheLimit() {
+        let v = Vocabulary(url: nil)
+        filled(v)
+        v.remove("Term1")
+        #expect(v.terms.count == Vocabulary.limit - 1)
+        _ = v.importText("Newcomer")
+        #expect(v.terms.count == Vocabulary.limit)
+        v.insert(.init(word: "Term1", heard: [], source: "user"), at: 1)
+        #expect(v.terms.count == Vocabulary.limit)
+        #expect(v.terms.contains { $0.word == "Term1" })
+        #expect(v.promptLines().contains("Term1"))
+    }
+
     @Test func editsThatArentAWordForAWordTeachNothing() {
         let v = Vocabulary(url: nil)
         v.confirm(heard: "持。", word: "讲。")

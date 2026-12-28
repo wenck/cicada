@@ -1,0 +1,12 @@
+# Real meeting data must never leave the machine. The evidence trail that IS committed is the
+# provenance manifests (verify/evidence/runs/*.json): hashes, numbers, commands, PIDs. What is
+# excluded below is either the user's own meeting audio or text transcribed from it, which cannot
+# be published in a repo.
+__pycache__/
+*.pyc
+evidence/**/*.wav
+evidence/**/*.m4a
+evidence/**/*.txt
+evidence/**/*.log
+# Scratch JSON that embeds a raw transcript (not a provenance manifest) must not be committed.
+evidence/cer-*.json

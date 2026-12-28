@@ -1,0 +1,91 @@
+{
+ "audio": {
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/latency-8s.wav",
+  "sha256": "23f1ff9f07c892fde095bb8d414f1c1b7a03970c658a248cc6f706551e82119c"
+ },
+ "child": {
+  "exit_code": 143,
+  "log": "/Users/wendic/cicada-refactor/verify/evidence/latency-daemon-cicada-refactor.log",
+  "pid": 8121,
+  "port": 53805
+ },
+ "commands": [
+  "/opt/homebrew/bin/uv run /Users/wendic/cicada-refactor/tools/local_asr_service.py # CICADA_ASR_PORT=53805, 1147-char hint, 8 s clip, 3 timed requests"
+ ],
+ "commit": "741236efcffb44cb022bdb3a414cfb32dcee841c",
+ "daemon_files": [
+  "tools/local_asr_service.py",
+  "tools/asr_service/__init__.py",
+  "tools/asr_service/app.py",
+  "tools/asr_service/language.py",
+  "tools/asr_service/model_files.py",
+  "tools/asr_service/model_manager.py",
+  "tools/asr_service/owners.py",
+  "tools/asr_service/vocabulary.py"
+ ],
+ "daemon_sha256": "e2a2e8c8b8e87bcb01d0d95d2dff96001f4a0ff4360371573bebb51f87969ff1",
+ "dirty": true,
+ "entry": "tools/local_asr_service.py",
+ "entry_sha256": "cb8ff69756120b5f5f3467afb79572cc69aaabf026a44d96d394f21f8b493aed",
+ "finished_at": "2026-12-28T14:30:40.316744+00:00",
+ "host": {
+  "machine": "arm64",
+  "python": "3.12.2",
+  "system": "macOS-15.8.6-arm64-arm-64bit"
+ },
+ "kind": "latency-8s",
+ "model": {
+  "dir": "/Users/wendic/.cache/asr_models/qwen3-asr-0.6b-4bit",
+  "files": {
+   "config.json": {
+    "exists": true,
+    "sha256": "923618cf5ca452fda0253a6be5c1a17f94a2e4851d3b98beb45848565587bd72",
+    "size": 7187
+   },
+   "model.safetensors": {
+    "exists": true,
+    "sha256": "70c7e67e588062adce4f10796e47ad42ead51c6671eda61a0987eae38ca95ddf",
+    "size": 708236945
+   },
+   "tokenizer_config.json": {
+    "exists": true,
+    "sha256": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
+    "size": 12487
+   }
+  }
+ },
+ "numbers": {
+  "cer": 1.7059,
+  "heard_chars": 42,
+  "hint_chars": 1147,
+  "ms_max": 517,
+  "ms_median": 517,
+  "ms_min": 516,
+  "ms_samples": [
+   517,
+   516,
+   517
+  ],
+  "offered": "1",
+  "reference_chars": 19,
+  "reference_lines": 1,
+  "used": "1"
+ },
+ "port": 53805,
+ "reference": {
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/reference-8s.txt",
+  "sha256": "199b9735673687df906e76e0bfcb1dee225c43ed491b1e90af7ca10ddde2b845"
+ },
+ "scoring": {
+  "path": "/Users/wendic/cicada-refactor/verify/tools/cer_slice.py",
+  "sha256": "b1fe9fcdce0d7a32c5b977316d711495cc5e2038f7b2b2639359585020b4c7d5"
+ },
+ "side": "new",
+ "started_at": "2026-12-28T14:30:37.661288+00:00",
+ "transcript": {
+  "chars": 42,
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/runs/new-20261228T143037727703Z-transcript.txt",
+  "sha256": "2b26b76edc8065bde596d42187b91e26d59390a68adbea251c431372a5fc5e81"
+ },
+ "tree": "/Users/wendic/cicada-refactor"
+}

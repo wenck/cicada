@@ -1,0 +1,50 @@
+{
+ "_about": "Every completion claim and the artifact that backs it. verify/gate.sh fails when an artifact is missing, when its hashes do not match the files on disk, or when the comparison it cites is refused.",
+ "claims": [
+  {
+   "id": "vocabulary-delivers-300",
+   "claim": "The hint budget is adaptive, not a fixed 300: measured whole terms delivered for a 300-term list are 14 at 2 s, 44 at 8 s and 185 at 30 s, every one a whole term and never a fragment. The pre-refactor daemon delivered 0 whole terms on the same input (197 chars, cut mid-term).",
+   "artifact": "evidence/vocabulary-report.json",
+   "produced_by": "pytest verify/test_vocabulary_delivery.py",
+   "checked_by": "pytest verify/test_vocabulary_delivery.py",
+   "kind": "test",
+   "caveat": "An earlier version of this claim said 300/300. That was true only of a 32,768-character fixed budget, which the measured 8 s latency (+543 ms) rejected. The shipped policy scales the budget with segment length (HINT_LATENCY_SHARE), so no fixed term count is promised."
+  },
+  {
+   "id": "old-baseline-cer",
+   "claim": "The pre-refactor daemon on the 180-360 s slice of session 20261119-141142 scores 10.99% CER (the 11.0% figure).",
+   "artifact": "evidence/runs/{old_cer_manifest}",
+   "produced_by": "python3 verify/measure.py cer --side old",
+   "kind": "cer"
+  },
+  {
+   "id": "health-fast-during-inference",
+   "claim": "/health answers in under 100 ms while a transcription is in flight (measured max 3.56 ms). POST /unload never blocks on the lock: idle it returns in ~23 ms with loaded=false; with an inference in flight it returns at once with loaded=true, pending=true and releases as soon as that request ends, which is the semantics the app relies on (it ignores the body).",
+   "artifact": "evidence/runs/{new_contract_manifest}",
+   "produced_by": "python3 verify/measure.py contract --side new",
+   "kind": "contract",
+   "caveat": "The pre-refactor daemon returned loaded=false unconditionally but blocked 5062 ms on the lock during inference. The response body therefore changed; the blocking behaviour it replaced was the defect. No caller reads the body."
+  },
+  {
+   "id": "bundle-ships-modules",
+   "claim": "An .app built from a fresh archive ships the daemon's modules in Contents/Resources and serves the contract from there, with no __pycache__.",
+   "artifact": "evidence/bundle-report.json",
+   "produced_by": "pytest verify/test_bundle.py",
+   "kind": "test"
+  },
+  {
+   "id": "ci-runs-python-suite",
+   "claim": "scripts/test.sh cannot exit 0 without running the daemon's Python suite, and both workflows install uv first.",
+   "artifact": "evidence/ci-report.json",
+   "produced_by": "pytest verify/test_ci_runs_python_suite.py",
+   "kind": "test"
+  },
+  {
+   "id": "cache-fallback-fails-closed",
+   "claim": "A ~/.cache fallback script that cannot report its manifest is refused, and nothing is launched.",
+   "artifact": "evidence/cache-fallback-report.json",
+   "produced_by": "pytest verify/test_cache_fallback.py",
+   "kind": "test"
+  }
+ ]
+}

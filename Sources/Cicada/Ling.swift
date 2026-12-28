@@ -1089,19 +1089,30 @@ final class LingClient: ObservableObject {
     }
 
     /// The user's terms as one `prompt` field, most recently useful first: the word, then how it
-    /// has been misheard. Capped so a long list cannot crowd out the audio. nil when there is
-    /// nothing to send.
+    /// has been misheard. All of them go: the daemon owns the only cap, on whole terms, against
+    /// the model's own budget, and reports how many it used.
+    ///
+    /// This bound exists only so a pathological list cannot make a huge request, and it must clear
+    /// a full list: `Vocabulary.limit` is 300 terms and a realistic term ("Morpho (heard as 莫拉,
+    /// 莫法)") runs to about 45 bytes, so 300 of them is ~13.5 KB. 32 KB leaves the daemon's own
+    /// hint budget the binding limit by a wide margin; the daemon owns that budget and decides how
+    /// much of the list actually reaches the model, from the segment length. This is only a payload
+    /// bound, and a single term over it is skipped rather than dropping the terms after it.
+    nonisolated static let vocabularyPayloadLimit = 32_768
+
     nonisolated static func vocabularyPrompt(_ terms: [String]) -> String? {
-        let lines = terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        guard !lines.isEmpty else { return nil }
-        var kept: [String] = []
-        var count = 0
-        for line in lines.prefix(40) {
-            if count + line.count > 800 { break }
-            kept.append(line)
-            count += line.count + 1
+        var lines: [String] = []
+        var size = 0
+        for term in terms {
+            let line = term.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            let add = line.utf8.count + (lines.isEmpty ? 0 : 1)
+            if add > vocabularyPayloadLimit { continue }
+            if size + add > vocabularyPayloadLimit { break }
+            lines.append(line)
+            size += add
         }
-        return kept.isEmpty ? nil : kept.joined(separator: "\n")
+        return lines.isEmpty ? nil : lines.joined(separator: "\n")
     }
 
     nonisolated static func multipart(fields: [(String, String)], file: Data, boundary: String) -> Data {

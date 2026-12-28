@@ -1,0 +1,56 @@
+{
+ "audio": {
+  "path": "/private/var/folders/cc/lf4jw0cx7fdd45d35h5w1gmm0000gn/T/pytest-of-wendic/pytest-18/test_a_real_child_serves_then_0/clip.wav",
+  "sha256": "3073fe87f37b8fd3cdbeaccce30e0ac6abf370054901beebd02f825e0a847944"
+ },
+ "commands": [
+  "python3 -m pytest verify/test_daemon_lifecycle.py::test_a_real_child_serves_then_exits_and_releases_its_port"
+ ],
+ "commit": "741236efcffb44cb022bdb3a414cfb32dcee841c",
+ "daemon_files": [
+  "tools/local_asr_service.py",
+  "tools/asr_service/__init__.py",
+  "tools/asr_service/app.py",
+  "tools/asr_service/language.py",
+  "tools/asr_service/model_files.py",
+  "tools/asr_service/model_manager.py",
+  "tools/asr_service/owners.py",
+  "tools/asr_service/vocabulary.py"
+ ],
+ "daemon_sha256": "9e8cfa366c24bf1948ef9243fb24026d90aec6979ef89bffc14713f40c39263e",
+ "dirty": true,
+ "entry": "tools/local_asr_service.py",
+ "entry_sha256": "4b7fc048518f8f119ad09a4fd7755f67868dfdc023975958d80f8dadff567125",
+ "finished_at": "2026-12-28T14:19:16.411463+00:00",
+ "host": {
+  "machine": "arm64",
+  "python": "3.12.2",
+  "system": "macOS-15.8.6-arm64-arm-64bit"
+ },
+ "kind": "lifecycle",
+ "model": null,
+ "numbers": {
+  "child_pid": 91422,
+  "exit_code": -15,
+  "lifetime_seconds": 0.19,
+  "orphans_after_exit": 0,
+  "port_released_after_exit": true
+ },
+ "port": 52838,
+ "reference": {
+  "path": "/private/var/folders/cc/lf4jw0cx7fdd45d35h5w1gmm0000gn/T/pytest-of-wendic/pytest-18/test_a_real_child_serves_then_0/clip.wav",
+  "sha256": "3073fe87f37b8fd3cdbeaccce30e0ac6abf370054901beebd02f825e0a847944"
+ },
+ "scoring": {
+  "path": "/Users/wendic/cicada-refactor/verify/test_daemon_lifecycle.py",
+  "sha256": "3839e11dca00260623f941c2846db21e3ef88c0630ee59722b4547187bd2bd48"
+ },
+ "side": "new",
+ "started_at": "2026-12-28T14:19:16.334855+00:00",
+ "transcript": {
+  "chars": 30,
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/runs/new-20261228T141916Z-lifecycle.txt",
+  "sha256": "1d8a83288faa2ba5a3b083c85847862e9b621b811ee102ba9242d352acb78eb1"
+ },
+ "tree": "/Users/wendic/cicada-refactor"
+}

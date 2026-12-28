@@ -23,6 +23,12 @@ tools/*
 !tools/README.md
 !tools/macos-vm/
 !tools/audio-probe/
+# The daemon's modules: the app bundles them beside local_asr_service.py (scripts/build.sh).
+!tools/asr_service/
+!tools/asr_service/**
+# Python bytecode: the tools/ whitelist above would otherwise re-include it.
+__pycache__/
+*.pyc
 
 # Windows: build output, spike results and clips (windows/spike/make-clips.sh, ming_asr.py)
 windows/**/bin/

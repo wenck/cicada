@@ -1,0 +1,90 @@
+{
+ "audio": {
+  "path": "/private/var/folders/cc/lf4jw0cx7fdd45d35h5w1gmm0000gn/T/pytest-of-wendic/pytest-21/health-contract0/clip.wav",
+  "sha256": "3073fe87f37b8fd3cdbeaccce30e0ac6abf370054901beebd02f825e0a847944"
+ },
+ "commands": [],
+ "commit": "741236efcffb44cb022bdb3a414cfb32dcee841c",
+ "daemon_files": [
+  "tools/local_asr_service.py",
+  "tools/asr_service/__init__.py",
+  "tools/asr_service/app.py",
+  "tools/asr_service/language.py",
+  "tools/asr_service/model_files.py",
+  "tools/asr_service/model_manager.py",
+  "tools/asr_service/owners.py",
+  "tools/asr_service/vocabulary.py"
+ ],
+ "daemon_sha256": "9e8cfa366c24bf1948ef9243fb24026d90aec6979ef89bffc14713f40c39263e",
+ "dirty": true,
+ "entry": "tools/local_asr_service.py",
+ "entry_sha256": "4b7fc048518f8f119ad09a4fd7755f67868dfdc023975958d80f8dadff567125",
+ "finished_at": "2026-12-28T14:25:34.564232+00:00",
+ "host": {
+  "machine": "arm64",
+  "python": "3.12.2",
+  "system": "macOS-15.8.6-arm64-arm-64bit"
+ },
+ "kind": "health-contract",
+ "model": null,
+ "numbers": {
+  "errors__empty_status": 200,
+  "errors__exit_code": -15,
+  "errors__infer_fail_status": 500,
+  "errors__pid": 1492,
+  "errors__port": 53413,
+  "errors__port_free_after_exit": true,
+  "errors__silent_status": 200,
+  "errors__target": "new",
+  "health_fast__exit_code": -15,
+  "health_fast__health_ms_max": 10.01,
+  "health_fast__health_ms_median": 7.83,
+  "health_fast__inference_seconds": 3.16,
+  "health_fast__pid": 1375,
+  "health_fast__port": 53375,
+  "health_fast__port_free_after_exit": true,
+  "health_fast__target": "new",
+  "health_shape__exit_code": -15,
+  "health_shape__loaded_after": true,
+  "health_shape__loaded_before": false,
+  "health_shape__pid": 1345,
+  "health_shape__port": 53360,
+  "health_shape__port_free_after_exit": true,
+  "health_shape__target": "new",
+  "owners__exit_code": -15,
+  "owners__pid": 1365,
+  "owners__pid_added_then_removed": 1341,
+  "owners__port": 53367,
+  "owners__port_free_after_exit": true,
+  "owners__target": "new",
+  "unload__exit_code": -15,
+  "unload__pid": 1429,
+  "unload__port": 53400,
+  "unload__port_free_after_exit": true,
+  "unload__target": "new",
+  "unload__unload_body": {
+   "loaded": true,
+   "pending": true,
+   "status": "ok"
+  },
+  "unload__unload_ms": 20.39,
+  "unload__unload_status": 200
+ },
+ "port": 53360,
+ "reference": {
+  "path": "/private/var/folders/cc/lf4jw0cx7fdd45d35h5w1gmm0000gn/T/pytest-of-wendic/pytest-21/health-contract0/clip.wav",
+  "sha256": "3073fe87f37b8fd3cdbeaccce30e0ac6abf370054901beebd02f825e0a847944"
+ },
+ "scoring": {
+  "path": "/Users/wendic/cicada-refactor/verify/test_health_contract.py",
+  "sha256": "15c6ffd173ec217c20380d955c4d6da9ece7b7305f50edaa0945e19a5b3ad27b"
+ },
+ "side": "new",
+ "started_at": "2026-12-28T14:25:34.513542+00:00",
+ "transcript": {
+  "chars": 978,
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/runs/new-20261228T142534Z-health-contract.json",
+  "sha256": "3c31090b549d8be88bbcae9f69019a79a37641b99742bc1af24e4eb14979b09a"
+ },
+ "tree": "/Users/wendic/cicada-refactor"
+}

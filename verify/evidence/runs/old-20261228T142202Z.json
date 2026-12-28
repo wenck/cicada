@@ -1,0 +1,77 @@
+{
+ "audio": {
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/slice-20261119-141142-180s.wav",
+  "sha256": "bc472fa22172b578eb197a3a07e7e2925f4798451695a5ff1770ec08f82a2a00"
+ },
+ "commands": [
+  "/tmp/cicada-verify/venv/bin/python /Users/wendic/cicada-refactor/verify/tools/cer_slice.py http://127.0.0.1:53009 /Users/wendic/Library/Application Support/LiveSubs/Sessions/20261119-141142 180.0 180.0 /Users/wendic/cicada-refactor/verify/evidence/cer-old  # VERIFY_PROMPT=/Users/wendic/cicada-refactor/verify/evidence/prompt300.txt"
+ ],
+ "commit": "741236efcffb44cb022bdb3a414cfb32dcee841c",
+ "daemon_files": [
+  "tools/local_asr_service.py"
+ ],
+ "daemon_sha256": "cc8d369fc20dde2f5b3524fd2d98fd32b6696e92fcd037588b5a6b0ce8e17d0a",
+ "dirty": false,
+ "entry": "tools/local_asr_service.py",
+ "entry_sha256": "b6637ed7686734b5c4fe5039cd05793e1a5b0f016a23668c1f45891a4feebbd7",
+ "finished_at": "2026-12-28T14:22:21.977302+00:00",
+ "host": {
+  "machine": "arm64",
+  "python": "3.12.2",
+  "system": "macOS-15.8.6-arm64-arm-64bit"
+ },
+ "kind": "cer",
+ "model": {
+  "dir": "/Users/wendic/.cache/asr_models/qwen3-asr-0.6b-4bit",
+  "files": {
+   "config.json": {
+    "exists": true,
+    "sha256": "923618cf5ca452fda0253a6be5c1a17f94a2e4851d3b98beb45848565587bd72",
+    "size": 7187
+   },
+   "model.safetensors": {
+    "exists": true,
+    "sha256": "70c7e67e588062adce4f10796e47ad42ead51c6671eda61a0987eae38ca95ddf",
+    "size": 708236945
+   },
+   "tokenizer_config.json": {
+    "exists": true,
+    "sha256": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
+    "size": 12487
+   }
+  }
+ },
+ "numbers": {
+  "cer": 0.1099,
+  "edit_distance": 81,
+  "heard_chars": 861,
+  "reference_chars": 794,
+  "reference_lines": 27,
+  "reference_units": 737,
+  "transcript_md5_from_scoring": "a7299773c7ee16aa185bbfc9d4b28feb",
+  "vocabulary_offered": null,
+  "vocabulary_used": null
+ },
+ "port": 53009,
+ "prompt": {
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/prompt300.txt",
+  "sha256": "4fbeb5863c7e89d5882e484c10fa7ec3b5402deafc1892797aef4ec0cbc50e9f"
+ },
+ "reference": {
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/reference-20261119-141142-180s.txt",
+  "sha256": "c3d4d2d54346014b1566692a5422b389df3715896cc85129b54a451432959bbb"
+ },
+ "scoring": {
+  "path": "/Users/wendic/cicada-refactor/verify/tools/cer_slice.py",
+  "sha256": "b1fe9fcdce0d7a32c5b977316d711495cc5e2038f7b2b2639359585020b4c7d5"
+ },
+ "scoring_output": "/Users/wendic/cicada-refactor/verify/evidence/cer-old.json",
+ "side": "old",
+ "started_at": "2026-12-28T14:22:02.582670+00:00",
+ "transcript": {
+  "chars": 862,
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/runs/old-20261228T142202Z-transcript.txt",
+  "sha256": "e7b68cc2b9440cf703625651d47cebead7f452a7af02820d124e290a7f4e82e9"
+ },
+ "tree": "/tmp/cicada-baseline-741236e"
+}

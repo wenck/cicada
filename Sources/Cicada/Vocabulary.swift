@@ -16,7 +16,11 @@ final class Vocabulary: ObservableObject {
         var used: Date? = nil
     }
 
-    /// More would make every sentence's request long, and more terms means more wrong swaps.
+    /// How many terms are kept and offered. `promptLines` sends at most this many, most recently
+    /// useful first; add/import/insert keep the list at it by dropping the least recently used
+    /// term (see `leastRecentlyUsedIndex`). More terms means more wrong swaps, so the list itself
+    /// stays bounded. The speech service's own hint budget is the second limit and it never splits
+    /// a term (tools/asr_service/vocabulary.py).
     static let limit = 300
 
     @Published private(set) var terms: [Term] = []
@@ -38,6 +42,10 @@ final class Vocabulary: ObservableObject {
                     try? data.write(to: url, options: .atomic)
                 }
             }
+        }
+        if terms.count > Self.limit {
+            trimToLimit()
+            save()
         }
     }
 
@@ -88,6 +96,10 @@ final class Vocabulary: ObservableObject {
         if let i = terms.firstIndex(where: { Self.key($0.word) == w }) {
             if !heard.isEmpty, !terms[i].heard.contains(where: { Self.key($0) == Self.key(heard) }) { terms[i].heard.append(heard) }
         } else {
+            // A full list makes room by dropping its least recently used term, as the settings
+            // footer promises ("满了优先用最近的"): the word being added always lands, and
+            // `promptLines` never holds a term it does not send.
+            makeRoom()
             terms.append(Term(word: word, heard: heard.isEmpty ? [] : [heard], source: source))
         }
         save()
@@ -120,14 +132,21 @@ final class Vocabulary: ObservableObject {
         terms.filter { t in t.heard.contains { Self.key($0) == Self.key(heard) } && Self.key(t.word) != Self.key(word ?? "") }.map(\.word)
     }
 
-    /// Back where it was, after 撤销 on a delete.
+    /// Back where it was, after 撤销 on a delete. A full list makes room the same way `add` does,
+    /// and the restored term keeps its old place.
     func insert(_ term: Term, at index: Int) {
         guard !terms.contains(where: { Self.key($0.word) == Self.key(term.word) }) else { return }
-        terms.insert(term, at: min(index, terms.count))
+        var at = min(max(index, 0), terms.count)
+        if terms.count >= Self.limit, let i = leastRecentlyUsedIndex() {
+            terms.remove(at: i)
+            if i < at { at -= 1 }
+        }
+        terms.insert(term, at: min(at, terms.count))
         save()
     }
 
-    /// What 粘贴导入 would do, before it does it (the sheet's counts and its button).
+    /// What 粘贴导入 would do, before it does it (the sheet's counts and its button). A full list
+    /// evicts rather than skips, so every new word counts as added, exactly as `importText` does.
     func preview(_ text: String) -> ImportResult {
         var r = ImportResult()
         var seen: Set<String> = []
@@ -195,12 +214,39 @@ final class Vocabulary: ObservableObject {
                 for h in entry.heard where !terms[i].heard.contains(where: { Self.key($0) == Self.key(h) }) { terms[i].heard.append(h) }
                 r.updated += 1
             } else {
+                // A full list drops its least recently used term, so the paste always lands: the
+                // preview counts exactly these adds and the request carries the recent words.
+                makeRoom()
                 terms.append(Term(word: entry.word, heard: entry.heard, source: "user"))
                 r.added += 1
             }
         }
         save()
         return r
+    }
+
+    /// A list saved before the cap, or edited by hand, keeps its most recently useful terms — the
+    /// same ones `promptLines` would have sent — and is written back so the file matches the UI.
+    private func trimToLimit() {
+        guard terms.count > Self.limit else { return }
+        let keep = Set(terms.indices.sorted { a, b in
+            let da = terms[a].used ?? .distantPast, db = terms[b].used ?? .distantPast
+            return da != db ? da > db : a > b
+        }.prefix(Self.limit))
+        terms = terms.indices.filter { keep.contains($0) }.map { terms[$0] }
+    }
+
+    /// Drop the term `promptLines` puts last when the list is full: never used, or used longest
+    /// ago; on a tie, the one added earliest. On an over-cap list this repeats until it fits.
+    private func makeRoom() {
+        while terms.count >= Self.limit, let i = leastRecentlyUsedIndex() { terms.remove(at: i) }
+    }
+
+    private func leastRecentlyUsedIndex() -> Int? {
+        terms.indices.min { a, b in
+            let da = terms[a].used ?? .distantPast, db = terms[b].used ?? .distantPast
+            return da != db ? da < db : a < b
+        }
     }
 
     private func save() {

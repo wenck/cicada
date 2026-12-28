@@ -1,0 +1,12 @@
+{
+ "suite": "CI runs the Python suite",
+ "produced_by": "verify/report.py",
+ "log": "/Users/wendic/cicada-refactor/verify/evidence/ci-report.log",
+ "passed": 4,
+ "failed": 0,
+ "errors": 0,
+ "skipped": 0,
+ "ok": true,
+ "summary": "4 passed in 0.64s",
+ "finished_at": "2026-12-28T15:22:06.588088+00:00"
+}

@@ -1,0 +1,12 @@
+{
+ "suite": "vocabulary delivery (300 terms, two heard forms)",
+ "produced_by": "verify/report.py",
+ "log": "/Users/wendic/cicada-refactor/verify/evidence/vocabulary-report.log",
+ "passed": 2,
+ "failed": 0,
+ "errors": 0,
+ "skipped": 0,
+ "ok": true,
+ "summary": "2 passed in 3.19s",
+ "finished_at": "2026-12-28T15:22:05.698448+00:00"
+}

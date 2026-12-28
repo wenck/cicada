@@ -1,0 +1,12 @@
+{
+ "suite": "bundle from a fresh archive",
+ "produced_by": "verify/report.py",
+ "log": "/Users/wendic/cicada-refactor/verify/evidence/bundle-report.log",
+ "passed": 4,
+ "failed": 0,
+ "errors": 0,
+ "skipped": 0,
+ "ok": true,
+ "summary": "4 passed in 127.80s (0:02:07)",
+ "finished_at": "2026-12-28T15:16:03.659958+00:00"
+}

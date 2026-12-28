@@ -1,0 +1,55 @@
+{
+ "audio": {
+  "path": "/private/var/folders/cc/lf4jw0cx7fdd45d35h5w1gmm0000gn/T/pytest-of-wendic/pytest-18/test_sigterm_is_graceful_and_s0/clip.wav",
+  "sha256": "f4c6d6cdd26d8419501eff66224bb59d80f8ac2ca87a7ba0fe6ac5469d4ab9c4"
+ },
+ "commands": [],
+ "commit": "741236efcffb44cb022bdb3a414cfb32dcee841c",
+ "daemon_files": [
+  "tools/local_asr_service.py",
+  "tools/asr_service/__init__.py",
+  "tools/asr_service/app.py",
+  "tools/asr_service/language.py",
+  "tools/asr_service/model_files.py",
+  "tools/asr_service/model_manager.py",
+  "tools/asr_service/owners.py",
+  "tools/asr_service/vocabulary.py"
+ ],
+ "daemon_sha256": "9e8cfa366c24bf1948ef9243fb24026d90aec6979ef89bffc14713f40c39263e",
+ "dirty": true,
+ "entry": "tools/local_asr_service.py",
+ "entry_sha256": "4b7fc048518f8f119ad09a4fd7755f67868dfdc023975958d80f8dadff567125",
+ "finished_at": "2026-12-28T14:19:21.254910+00:00",
+ "host": {
+  "machine": "arm64",
+  "python": "3.12.2",
+  "system": "macOS-15.8.6-arm64-arm-64bit"
+ },
+ "kind": "lifecycle",
+ "model": null,
+ "numbers": {
+  "child_pid": 91438,
+  "orphans_after_sigkill": 0,
+  "sigkill_exit_code": -9,
+  "sigkill_seconds": 0.01,
+  "sigterm_exit_code": -15,
+  "sigterm_seconds": 2.43
+ },
+ "port": 52877,
+ "reference": {
+  "path": "/private/var/folders/cc/lf4jw0cx7fdd45d35h5w1gmm0000gn/T/pytest-of-wendic/pytest-18/test_sigterm_is_graceful_and_s0/clip.wav",
+  "sha256": "f4c6d6cdd26d8419501eff66224bb59d80f8ac2ca87a7ba0fe6ac5469d4ab9c4"
+ },
+ "scoring": {
+  "path": "/Users/wendic/cicada-refactor/verify/test_daemon_lifecycle.py",
+  "sha256": "3839e11dca00260623f941c2846db21e3ef88c0630ee59722b4547187bd2bd48"
+ },
+ "side": "new",
+ "started_at": "2026-12-28T14:19:21.195009+00:00",
+ "transcript": {
+  "chars": 42,
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/runs/new-20261228T141921Z-lifecycle.txt",
+  "sha256": "9d978be0ef005c291dffe6b8026464a0f3537a8b54552029fa3b4e416a2091ad"
+ },
+ "tree": "/Users/wendic/cicada-refactor"
+}

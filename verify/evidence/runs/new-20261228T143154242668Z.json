@@ -1,0 +1,179 @@
+{
+ "audio": {
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/latency-8s.wav",
+  "sha256": "23f1ff9f07c892fde095bb8d414f1c1b7a03970c658a248cc6f706551e82119c"
+ },
+ "child": {
+  "exit_code": 143,
+  "log": "/Users/wendic/.amp/in/calibrate-daemon.log",
+  "pid": 8389,
+  "port": 53929
+ },
+ "commands": [
+  "/opt/homebrew/bin/uv run /Users/wendic/.amp/in/calib-tree/tools/local_asr_service.py # CICADA_ASR_PORT=53929, hints [195, 1175, 1987], 3 rounds interleaved, 8 s clip"
+ ],
+ "commit": null,
+ "daemon_files": [
+  "tools/local_asr_service.py",
+  "tools/asr_service/__init__.py",
+  "tools/asr_service/app.py",
+  "tools/asr_service/language.py",
+  "tools/asr_service/model_files.py",
+  "tools/asr_service/model_manager.py",
+  "tools/asr_service/owners.py",
+  "tools/asr_service/vocabulary.py"
+ ],
+ "daemon_sha256": "f1fe394549bf3c5b5ebed5585a978f7857908b3707e3acaaa02704e01fcc2689",
+ "dirty": false,
+ "entry": "tools/local_asr_service.py",
+ "entry_sha256": "cb8ff69756120b5f5f3467afb79572cc69aaabf026a44d96d394f21f8b493aed",
+ "finished_at": "2026-12-28T14:32:00.951061+00:00",
+ "host": {
+  "machine": "arm64",
+  "python": "3.12.2",
+  "system": "macOS-15.8.6-arm64-arm-64bit"
+ },
+ "kind": "calibrate-8s",
+ "model": {
+  "dir": "/Users/wendic/.cache/asr_models/qwen3-asr-0.6b-4bit",
+  "files": {
+   "config.json": {
+    "exists": true,
+    "sha256": "923618cf5ca452fda0253a6be5c1a17f94a2e4851d3b98beb45848565587bd72",
+    "size": 7187
+   },
+   "model.safetensors": {
+    "exists": true,
+    "sha256": "70c7e67e588062adce4f10796e47ad42ead51c6671eda61a0987eae38ca95ddf",
+    "size": 708236945
+   },
+   "tokenizer_config.json": {
+    "exists": true,
+    "sha256": "4942d005604266809309cabc9f4e9cb89ce855d59b14681fdc0e1cc62ea26c4c",
+    "size": 12487
+   }
+  }
+ },
+ "numbers": {
+  "fit": {
+   "a_ms": 206.7,
+   "b_ms_per_char": 0.288,
+   "predicted_total_ms_at_old_198_chars": 263.7
+  },
+  "note": "calibration copy: only HINT_LATENCY_SHARE changed so budget_for(8)=2400",
+  "predicted_total_ms_at_1147_chars": 537.1,
+  "predicted_total_ms_at_1231_chars": 561.3,
+  "residual_max_abs": 15.1,
+  "residuals": [
+   {
+    "chars": 195,
+    "ms": 271.0,
+    "predicted": 262.9,
+    "residual": 8.1
+   },
+   {
+    "chars": 195,
+    "ms": 268.0,
+    "predicted": 262.9,
+    "residual": 5.1
+   },
+   {
+    "chars": 195,
+    "ms": 267.0,
+    "predicted": 262.9,
+    "residual": 4.1
+   },
+   {
+    "chars": 1175,
+    "ms": 534.0,
+    "predicted": 545.1,
+    "residual": -11.1
+   },
+   {
+    "chars": 1175,
+    "ms": 533.0,
+    "predicted": 545.1,
+    "residual": -12.1
+   },
+   {
+    "chars": 1175,
+    "ms": 530.0,
+    "predicted": 545.1,
+    "residual": -15.1
+   },
+   {
+    "chars": 1987,
+    "ms": 787.0,
+    "predicted": 779.0,
+    "residual": 8.0
+   },
+   {
+    "chars": 1987,
+    "ms": 787.0,
+    "predicted": 779.0,
+    "residual": 8.0
+   },
+   {
+    "chars": 1987,
+    "ms": 784.0,
+    "predicted": 779.0,
+    "residual": 5.0
+   }
+  ],
+  "rows": [
+   {
+    "chars": 195,
+    "median": 268,
+    "offered": "1",
+    "samples": [
+     271,
+     268,
+     267
+    ],
+    "used": "1",
+    "used_terms": 7
+   },
+   {
+    "chars": 1175,
+    "median": 533,
+    "offered": "1",
+    "samples": [
+     534,
+     533,
+     530
+    ],
+    "used": "1",
+    "used_terms": 42
+   },
+   {
+    "chars": 1987,
+    "median": 787,
+    "offered": "1",
+    "samples": [
+     787,
+     787,
+     784
+    ],
+    "used": "1",
+    "used_terms": 71
+   }
+  ]
+ },
+ "port": 53929,
+ "reference": {
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/reference-8s.txt",
+  "sha256": "199b9735673687df906e76e0bfcb1dee225c43ed491b1e90af7ca10ddde2b845"
+ },
+ "scoring": {
+  "path": "/Users/wendic/cicada-refactor/verify/tools/cer_slice.py",
+  "sha256": "b1fe9fcdce0d7a32c5b977316d711495cc5e2038f7b2b2639359585020b4c7d5"
+ },
+ "side": "new",
+ "started_at": "2026-12-28T14:31:54.158272+00:00",
+ "transcript": {
+  "chars": 1548,
+  "path": "/Users/wendic/cicada-refactor/verify/evidence/runs/new-20261228T143154242668Z-transcript.txt",
+  "sha256": "5d9ae6fe9afeceac089d1d471503cc17177dcb0622d30eb6398ff88cf6d67410"
+ },
+ "tree": "/Users/wendic/.amp/in/calib-tree"
+}

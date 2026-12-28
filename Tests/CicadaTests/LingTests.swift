@@ -395,12 +395,46 @@ final class LingStub: URLProtocol, @unchecked Sendable {
         }
     }
 
-    @Test func vocabularyPromptKeepsRecentTermsAndStopsAtTheCap() {
-        let lines = (0..<50).map { "词\($0)" }
+    @Test func vocabularyPromptSendsEveryTerm() {
+        // The daemon owns the one cap, on whole terms; the app must not cut a 300-term list to 40.
+        let lines = (0..<300).map { "词\($0)" }
         let prompt = LingClient.vocabularyPrompt(lines)
-        #expect(prompt?.split(separator: "\n").count == 40)
+        #expect(prompt?.split(separator: "\n").count == 300)
+        #expect(prompt == lines.joined(separator: "\n"))
         #expect(LingClient.vocabularyPrompt(["  Morpho (heard as 莫拉)  ", "", "  "]) == "Morpho (heard as 莫拉)")
         #expect(LingClient.vocabularyPrompt([]) == nil)
         #expect(LingClient.vocabularyPrompt(["   "]) == nil)
+    }
+
+    @Test func vocabularyPromptSkipsAnOversizedTermAndKeepsTheRest() {
+        // A single bad entry — a heard form with no length bound, pasted at 40 KB — must not cost
+        // the user every term after it.
+        let huge = String(repeating: "长", count: 20_000)
+        #expect(huge.utf8.count > LingClient.vocabularyPayloadLimit)
+        let prompt = LingClient.vocabularyPrompt([huge, "Pendle"])
+        #expect(prompt == "Pendle")
+        #expect(LingClient.vocabularyPrompt(["Pendle", huge, "Morpho"]) == "Pendle\nMorpho")
+        #expect(LingClient.vocabularyPrompt([huge]) == nil)
+    }
+
+    @Test func vocabularyPromptOnlyBoundsThePayload() {
+        // A full list of realistic terms — "Morpho (heard as 莫拉, 莫法)" is about 45 bytes — is
+        // ~13.5 KB for 300 of them. The payload bound must clear that, or it becomes the very
+        // second cap this refactor removed. This pins the arithmetic.
+        let realistic = (0..<300).map { "Term\($0) (heard as 词\($0), 词\($0)X)" }
+        let widest = realistic.map { $0.utf8.count }.max() ?? 0
+        #expect(300 * widest <= LingClient.vocabularyPayloadLimit,
+                "a full 300-term list at \(widest) bytes a term needs \(300 * widest) bytes")
+        let prompt = LingClient.vocabularyPrompt(realistic)
+        #expect(prompt?.split(separator: "\n").count == 300)
+        #expect((prompt ?? "").utf8.count <= LingClient.vocabularyPayloadLimit)
+        // A pathological payload (300 terms of 36 CJK characters + 4 digits, 112 bytes each) is cut
+        // at the bound, at a whole term, so no term reaches the daemon in pieces.
+        let huge = (0..<300).map { String(repeating: "长", count: 36) + String(format: "%04d", $0) }
+        let cut = LingClient.vocabularyPrompt(huge)
+        #expect((cut ?? "").utf8.count <= LingClient.vocabularyPayloadLimit)
+        #expect(cut?.split(separator: "\n").allSatisfy { $0.count == 40 } == true)
+        #expect((cut?.split(separator: "\n").count ?? 0) < huge.count)
+        #expect(cut?.split(separator: "\n").first == Substring(huge[0]))
     }
 }
