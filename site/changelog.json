@@ -37,14 +37,6 @@
         ],
         "title": "允许过麦克风但从没用过的应用，不再被当成正在通话。",
         "text": "这类应用会让知了以为一直在开会，没人说话时也不自动结束。"
-      },
-      {
-        "kind": "new",
-        "platforms": [
-          "mac"
-        ],
-        "title": "把会议声音交给自己的本机服务时，默认用 Qwen3-ASR 识别，中英混说更准，自带标点。",
-        "text": "安装本机识别服务时换成 Qwen3-ASR-1.7B 的 8-bit 版：需要 uv，模型放在 ~/.cache/asr_models/qwen3-asr-1.7b-8bit。之前用的 SenseVoice 模型可以删掉。只支持 Apple 芯片。"
       }
     ]
   },

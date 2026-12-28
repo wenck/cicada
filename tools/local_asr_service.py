@@ -1,11 +1,10 @@
 # /// script
-# requires-python = ">=3.10,<3.13"
+# requires-python = ">=3.10"
 # dependencies = [
 #     "fastapi",
 #     "uvicorn",
 #     "python-multipart",
-#     "mlx-qwen3-asr",
-#     "wetext",
+#     "sherpa-onnx>=1.10.0",
 #     "soundfile",
 #     "numpy",
 # ]
@@ -18,18 +17,20 @@ import sys
 import threading
 import numpy as np
 import soundfile as sf
+import sherpa_onnx
 from fastapi import FastAPI, File, UploadFile, Form
 from fastapi.responses import JSONResponse
-from mlx_qwen3_asr import Session
-from wetext import Normalizer
 
-app = FastAPI(title="Local Qwen3-ASR (8-bit MLX) Server for Cicada")
+app = FastAPI(title="Local SenseVoice ASR Server for Cicada")
 
 PORT = int(os.environ.get("CICADA_ASR_PORT", "8000"))
 
-MODEL_DIR = os.path.expanduser("~/.cache/asr_models/qwen3-asr-1.7b-8bit")
-if not os.path.exists(os.path.join(MODEL_DIR, "config.json")):
-    print(f"Error: Model not found at {MODEL_DIR}", file=sys.stderr)
+MODEL_DIR = os.path.expanduser("~/.cache/asr_models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17")
+MODEL_PATH = os.path.join(MODEL_DIR, "model.int8.onnx")
+TOKENS_PATH = os.path.join(MODEL_DIR, "tokens.txt")
+
+if not os.path.exists(MODEL_PATH):
+    print(f"Error: Model not found at {MODEL_PATH}", file=sys.stderr)
     sys.exit(1)
 
 # Owner PIDs (Cicada apps that want this service up). The watchdog exits the process when every
@@ -40,19 +41,19 @@ had_owner = False
 owners_lock = threading.Lock()
 
 
-def add_owner(pid: int):
+def add_owner(pid):
     global had_owner
     with owners_lock:
         owners.add(pid)
         had_owner = True
 
 
-def del_owner(pid: int):
+def del_owner(pid):
     with owners_lock:
         owners.discard(pid)
 
 
-def pid_alive(pid: int) -> bool:
+def pid_alive(pid):
     try:
         os.kill(pid, 0)
         return True
@@ -82,59 +83,21 @@ if initial_owner:
 
 threading.Thread(target=watch_owners, daemon=True).start()
 
-print(f"Loading Qwen3-ASR-1.7B (8-bit MLX) model from {MODEL_DIR}...")
-session = Session(model=MODEL_DIR)
-zh_itn = Normalizer(lang="zh", operator="itn")
-infer_lock = threading.Lock()
-print("Qwen3-ASR-1.7B (8-bit MLX) model loaded successfully!")
+print(f"Loading SenseVoice model from {MODEL_DIR}...")
+recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+    model=MODEL_PATH,
+    tokens=TOKENS_PATH,
+    num_threads=4,
+    use_itn=True,
+)
+print("SenseVoice ASR model loaded successfully!")
 
-LANG_IN_MAP = {
-    "zh": "Chinese",
-    "zh-cn": "Chinese",
-    "zh-tw": "Chinese",
-    "chinese": "Chinese",
-    "en": "English",
-    "english": "English",
-    "yue": "Cantonese",
-    "cantonese": "Cantonese",
-    "ja": "Japanese",
-    "japanese": "Japanese",
-    "ko": "Korean",
-    "korean": "Korean",
-}
+TAG_PATTERN = re.compile(r"<\|.*?\|>")
 
-LANG_OUT_MAP = {
-    "chinese": "zh",
-    "english": "en",
-    "cantonese": "yue",
-    "japanese": "ja",
-    "korean": "ko",
-}
-
-
-def normalize_input_language(lang: str | None) -> str | None:
-    if not lang:
-        return None
-    key = lang.strip().lower()
-    if key in ("", "auto"):
-        return None
-    return LANG_IN_MAP.get(key, lang.strip())
-
-
-def normalize_output_language(lang: str | None) -> str:
-    if not lang:
-        return "zh"
-    key = lang.strip().lower()
-    return LANG_OUT_MAP.get(key, key)
-
-
-def normalize_context(prompt: str | None) -> str | None:
-    if not prompt:
-        return None
-    cleaned = re.sub(r"[,，、;\n\r\t]+", " ", prompt)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned or None
-
+def clean_sense_voice_output(text: str) -> str:
+    # Remove special tags like <|NEUTRAL|>, <|HAPPY|>, <|zh|>, etc.
+    cleaned = TAG_PATTERN.sub("", text).strip()
+    return cleaned
 
 @app.post("/audio/transcriptions")
 @app.post("/v1/audio/transcriptions")
@@ -142,7 +105,6 @@ async def transcribe(
     file: UploadFile = File(...),
     model: str = Form(None),
     language: str = Form(None),
-    prompt: str = Form(None),
     temperature: float = Form(0.0),
 ):
     try:
@@ -153,31 +115,24 @@ async def transcribe(
         with io.BytesIO(content) as bio:
             audio_data, sample_rate = sf.read(bio, dtype="float32")
 
-        if audio_data.ndim > 1:
+        if len(audio_data.shape) > 1:
             audio_data = np.mean(audio_data, axis=1)
 
         # Silence check: nothing heard is an empty transcript, not a guessed language.
-        energy = float(np.mean(np.abs(audio_data))) if len(audio_data) > 0 else 0.0
+        energy = np.mean(np.abs(audio_data)) if len(audio_data) > 0 else 0
         if energy < 1e-4:
             return JSONResponse({"text": ""})
 
-        req_lang = normalize_input_language(language)
-        ctx = normalize_context(prompt)
-        with infer_lock:
-            res = session.transcribe(
-                (audio_data, int(sample_rate)),
-                language=req_lang,
-                context=ctx,
-            )
+        stream = recognizer.create_stream()
+        stream.accept_waveform(sample_rate, audio_data)
+        recognizer.decode_stream(stream)
 
-        text = (res.text or "").strip()
-        lang = normalize_output_language(getattr(res, "language", None))
+        raw_text = stream.result.text or ""
+        text = clean_sense_voice_output(raw_text)
 
-        if text and lang in ("zh", "yue"):
-            try:
-                text = zh_itn.normalize(text).strip()
-            except Exception as itn_err:
-                print(f"ITN warning: {itn_err}", file=sys.stderr)
+        # Clean language code: <|zh|> -> zh
+        raw_lang = getattr(stream.result, "lang", None) or "zh"
+        lang = raw_lang.replace("<|", "").replace("|>", "").strip() or "zh"
 
         if text:
             print(f"[ASR ({lang})]: {text}")
@@ -189,29 +144,20 @@ async def transcribe(
         print(f"Transcription error: {e}", file=sys.stderr)
         return JSONResponse({"error": str(e)}, status_code=500)
 
-
 @app.post("/owner")
 async def owner_add(pid: int):
     add_owner(pid)
     return {"owners": sorted(owners)}
-
 
 @app.delete("/owner")
 async def owner_del(pid: int):
     del_owner(pid)
     return {"owners": sorted(owners)}
 
-
 @app.get("/health")
 @app.get("/")
 async def health():
-    return {
-        "status": "ok",
-        "service": "cicada-local-asr",
-        "model": "qwen3-asr-1.7b-8bit",
-        "owners": sorted(owners),
-    }
-
+    return {"status": "ok", "service": "cicada-local-asr", "model": "sense-voice-int8", "owners": sorted(owners)}
 
 if __name__ == "__main__":
     import uvicorn

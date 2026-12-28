@@ -1,6 +1,6 @@
 import Foundation
 
-/// Keeps the local Qwen3-ASR daemon (`tools/local_asr_service.py` under `uv run`) running
+/// Keeps the local SenseVoice ASR daemon (`tools/local_asr_service.py` under `uv run`) running
 /// while the speech settings point at a local address, and registers this app as an owner. The
 /// script's own watchdog exits it once every owner PID is gone, so no quit path of this app — a
 /// clean quit, SIGTERM, kill -9 or a crash — can orphan it.
@@ -13,7 +13,7 @@ import Foundation
     /// The daemon takes seconds to load the model: a sync in that window must not launch another.
     private var launchedAt = Date.distantPast
 
-    private let modelDir = NSString(string: "~/.cache/asr_models/qwen3-asr-1.7b-8bit").expandingTildeInPath
+    private let modelDir = NSString(string: "~/.cache/asr_models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17").expandingTildeInPath
     private let cacheScript = NSString(string: "~/.cache/asr_models/local_asr_service.py").expandingTildeInPath
     private static let uvCandidates = [
         "/opt/homebrew/bin/uv", "/usr/local/bin/uv",
@@ -64,7 +64,7 @@ import Foundation
     private func wantedPort(_ c: AIConfig) -> Int? {
         guard let base = c.hearBase, let host = base.host, AIProvider.isLocal(host), let port = base.port
         else { return nil }
-        guard FileManager.default.fileExists(atPath: (modelDir as NSString).appendingPathComponent("config.json")) else {
+        guard FileManager.default.fileExists(atPath: (modelDir as NSString).appendingPathComponent("model.int8.onnx")) else {
             debugLog("local-asr: model not found in \(modelDir)")
             return nil
         }
