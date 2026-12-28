@@ -340,6 +340,7 @@ final class AppModel: ObservableObject {
             }
         }
         translator.glossary = { [weak self] in self?.notes.glossary ?? [] }
+        translator.vocabulary = { [weak self] in self?.vocabulary.promptLines() ?? [] }
         translator.fixContext = { [weak self] text in self?.fixes.context(for: text) }
         translator.onFixes = { [weak self] text, edits in self?.fixes.received(text, edits) }
         fixes.onLineFixed = { [weak self] id, line in self?.lineFixed(id, line) }

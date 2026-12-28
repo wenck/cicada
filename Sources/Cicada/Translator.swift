@@ -94,6 +94,9 @@ final class TranslationService {
     let ling: LingClient
     /// Names and terms the notes have settled on, e.g. "江充 (Jiang Chong)".
     var glossary: () -> [String] = { [] }
+    /// The user's own word list (`Vocabulary.promptLines`), for the local speech service only.
+    /// The notes' guesses stay out of that request: they are often wrong.
+    var vocabulary: () -> [String] = { [] }
 
     /// What a finished sentence's request carries so the service can also point out misheard words
     /// (改正听错的词). nil: fixing is off, and the request is the plain translation it always was.
@@ -364,7 +367,7 @@ final class TranslationService {
         if ling.transcribes {
             // No language sent: a speech model takes it as an order, and an English line in a
             // Chinese meeting would come back as Chinese. The server tells the language itself.
-            let heard = try await ling.transcribe(wav, language: nil)
+            let heard = try await ling.transcribe(wav, language: nil, terms: vocabulary())
             return CloudHearing.transcript(heard.text, reported: heard.language, hint: hint, target: target, seconds: seconds)
         }
         guard ling.hearsAudio else { throw LingClient.Failure.noKey }

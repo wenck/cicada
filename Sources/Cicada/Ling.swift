@@ -890,14 +890,15 @@ final class LingClient: ObservableObject {
 
     /// What the custom service's speech model heard in `wav` (a 16 kHz mono WAV): standard
     /// `/audio/transcriptions` (Qwen3-ASR, Whisper servers, Fun-ASR). `language` (a BCP-47 code) is
-    /// the hint, for servers that take one. Throws like a chat call, so listening can tell a
-    /// service that is down from a quiet meeting.
-    func transcribe(_ wav: Data, language: String?, timeout: TimeInterval = 12) async throws -> (text: String, language: String?) {
+    /// the hint, for servers that take one. `terms` is the user's word list, sent only when the
+    /// speech address is this Mac: a third-party server's request stays the shape it already was.
+    /// Throws like a chat call, so listening can tell a service that is down from a quiet meeting.
+    func transcribe(_ wav: Data, language: String?, terms: [String] = [], timeout: TimeInterval = 12) async throws -> (text: String, language: String?) {
         guard let key else { throw Failure.noKey }
         let c = config()
         guard let base = c.hearBase, let model = c.hearModel else { throw Failure.noKey }
         do {
-            return try await executeTranscribe(wav, language: language, base: base, model: model, key: key, timeout: timeout)
+            return try await executeTranscribe(wav, language: language, terms: terms, base: base, model: model, key: key, timeout: timeout)
         } catch let failure as Failure {
             let isRetryable: Bool
             switch failure {
@@ -913,7 +914,7 @@ final class LingClient: ObservableObject {
                 let backupTimeout = failure == .timeout ? max(4, timeout / 2) : timeout
                 debugLog("ling: primary model \(model) failed (\(Self.name(failure))); trying backup model \(backupModel)")
                 do {
-                    return try await executeTranscribe(wav, language: language, base: backupBase, model: backupModel,
+                    return try await executeTranscribe(wav, language: language, terms: terms, base: backupBase, model: backupModel,
                                                        key: backupKey, timeout: backupTimeout, isPrimaryKey: false)
                 } catch {
                     debugLog("ling: backup model \(backupModel) also failed: \(error)")
@@ -926,7 +927,7 @@ final class LingClient: ObservableObject {
 
     /// `isPrimaryKey` false (the backup call): a 401/403 is the backup's own auth problem and must
     /// not mark the main key bad.
-    private func executeTranscribe(_ wav: Data, language: String?, base: URL, model: String,
+    private func executeTranscribe(_ wav: Data, language: String?, terms: [String], base: URL, model: String,
                                    key: String, timeout: TimeInterval, isPrimaryKey: Bool = true) async throws -> (text: String, language: String?) {
         // The speech server's own start gate: its 429 doesn't pause translation, and the backup
         // call doesn't wait out the primary's Retry-After.
@@ -956,7 +957,7 @@ final class LingClient: ObservableObject {
 
         // Standard `/audio/transcriptions` first (Qwen3-ASR, Whisper servers, Fun-ASR).
         do {
-            let out = try await transcribeMultipart(wav, language: language, base: base, model: model,
+            let out = try await transcribeMultipart(wav, language: language, terms: terms, base: base, model: model,
                                                     key: key, timeout: timeout, isPrimaryKey: isPrimaryKey)
             multipartEndpoints.insert(endpointKey)
             report(call, .translate, at: started, queued: queued, outcome: "ok", chars: out.text.count)
@@ -1003,8 +1004,10 @@ final class LingClient: ObservableObject {
         }
     }
 
-    /// The standard shape: multipart with the WAV as a file.
-    private func transcribeMultipart(_ wav: Data, language: String?, base: URL, model: String,
+    /// The standard shape: multipart with the WAV as a file. The user's terms go in OpenAI's
+    /// `prompt` field, and only to this Mac: a Whisper server on another address would treat that
+    /// field as a style hint, so a LAN or cloud speech service is left exactly as it was.
+    private func transcribeMultipart(_ wav: Data, language: String?, terms: [String], base: URL, model: String,
                                      key: String, timeout: TimeInterval, isPrimaryKey: Bool) async throws -> (text: String, language: String?) {
         var req = URLRequest(url: base.appendingPathComponent("audio/transcriptions"))
         req.httpMethod = "POST"
@@ -1013,6 +1016,9 @@ final class LingClient: ObservableObject {
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         var fields = [("model", model), ("temperature", "0")]
         if let language { fields.append(("language", String(language.prefix { $0 != "-" }))) }
+        if let host = base.host, AIProvider.isLocal(host), let prompt = Self.vocabularyPrompt(terms) {
+            fields.append(("prompt", prompt))
+        }
         req.httpBody = Self.multipart(fields: fields, file: wav, boundary: boundary)
         let data = try await send(req, key: key, contentType: nil, notes: !isPrimaryKey)
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1080,6 +1086,22 @@ final class LingClient: ObservableObject {
         } catch {
             return .fail(code: nil)
         }
+    }
+
+    /// The user's terms as one `prompt` field, most recently useful first: the word, then how it
+    /// has been misheard. Capped so a long list cannot crowd out the audio. nil when there is
+    /// nothing to send.
+    nonisolated static func vocabularyPrompt(_ terms: [String]) -> String? {
+        let lines = terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+        var kept: [String] = []
+        var count = 0
+        for line in lines.prefix(40) {
+            if count + line.count > 800 { break }
+            kept.append(line)
+            count += line.count + 1
+        }
+        return kept.isEmpty ? nil : kept.joined(separator: "\n")
     }
 
     nonisolated static func multipart(fields: [(String, String)], file: Data, boundary: String) -> Data {

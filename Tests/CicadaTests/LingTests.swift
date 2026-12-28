@@ -394,4 +394,13 @@ final class LingStub: URLProtocol, @unchecked Sendable {
             try LingClient.chatTranscript(Data("{}".utf8))
         }
     }
+
+    @Test func vocabularyPromptKeepsRecentTermsAndStopsAtTheCap() {
+        let lines = (0..<50).map { "词\($0)" }
+        let prompt = LingClient.vocabularyPrompt(lines)
+        #expect(prompt?.split(separator: "\n").count == 40)
+        #expect(LingClient.vocabularyPrompt(["  Morpho (heard as 莫拉)  ", "", "  "]) == "Morpho (heard as 莫拉)")
+        #expect(LingClient.vocabularyPrompt([]) == nil)
+        #expect(LingClient.vocabularyPrompt(["   "]) == nil)
+    }
 }
