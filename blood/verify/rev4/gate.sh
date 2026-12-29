@@ -79,7 +79,12 @@ else
 fi
 
 # ---------------------------------------------------------------- build
-blood build >"$OUT/build.txt" 2>&1; BUILD_RC=$?
+# Built to an explicit path. A bare `blood build` writes ./app at the project root, so the
+# no-Swift step below would inspect whatever binary an EARLIER bundle left at
+# build/cicada-blood — a stale artefact certifying a tree it was not built from, which is the
+# exact failure this gate exists to prevent. It surfaced on a fresh clone, where no earlier
+# bundle had left one and the step failed outright.
+blood build --dev -o "$PROJECT/build/cicada-blood" >"$OUT/build.txt" 2>&1; BUILD_RC=$?
 verdict build "$([ "$BUILD_RC" -eq 0 ] && echo 0 || echo 1)" "exit=$BUILD_RC"
 
 # ---------------------------------------------------------------- no Swift in the build
