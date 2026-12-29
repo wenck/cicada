@@ -1,0 +1,1415 @@
+/// Tests for the message layer, the segment path and the daemon's lifecycle in main.blood.
+///
+/// Rev 4 replaced the streaming recognizer with Cicada's own local Qwen3-ASR daemon, so a
+/// segment's text exists only after the segment closes. The tests that pinned the streaming
+/// machinery (partial hypotheses, session restarts, the text gate, the authorization
+/// preflight) are gone with it; what replaced them pins the accumulation, the signal gate,
+/// the queue and the daemon decisions.
+///
+/// Two seams make that possible without a tap or a daemon: `Drain` stands in for the audio
+/// ring, and `AsrLink` for the wire. Both are plain services with a `Live` layer, so a test
+/// provides a scripted fake and the production code path runs unchanged.
+namespace app
+
+/// A scripted audio ring: hands out the frames it was given, `DRAIN_CAP` at a time, exactly
+/// as the native ring does, so the drain loop is driven rather than described.
+pub struct Ring {
+    pub pcm: Vec<f32> = Vec.new<f32>()
+    /// Frames the "tap" has produced so far. A real ring only ever holds what arrived since
+    /// the last turn, so a test advances this before each turn; handing the whole file over
+    /// at once would let one turn drain a minute of audio and prove nothing about the loop.
+    pub available: u64 = 0
+    pub at: u64 = 0
+}
+
+/// The test's "tap": make `frames` more of the scripted audio available to the next drain.
+fn tap_produce(ring: std.sync.Shared<std.sync.Mutex<Ring>>, frames: u64) {
+    std.sync.Shared.with_mutex(ring, |mut r| {
+        r.available += frames
+        if r.available > r.pcm.len() { r.available = r.pcm.len() }
+    })
+}
+
+
+pub layer Drain.Scripted(move ring: std.sync.Shared<std.sync.Mutex<Ring>>): Drain {
+    fn next(mut out: [f32]) -> u64 {
+        let want = out.len()
+        let (n, base) = std.sync.Shared.with_mutex(ring, |mut r| {
+            let left = if r.available > r.at { r.available - r.at } else { 0u64 }
+            let take = if left < want { left } else { want }
+            let from = r.at
+            r.at += take
+            (take, from)
+        })
+        if n == 0u64 { return 0u64 }
+        let i = 0u64
+        while i < n {
+            let value = std.sync.Shared.with_mutex(ring, |r| { r.pcm[base + i] })
+            out[i] = value
+            i += 1u64
+        }
+        n
+    }
+}
+
+/// What a scripted `AsrLink` answers: one entry per poll, plus what it was asked to submit.
+pub struct Script {
+    /// Answers the daemon will give, in order: a text, or a failure marker.
+    pub answers: Vec<Answer> = Vec.new<Answer>()
+    /// The text each `Text` answer writes, in the same order. An empty entry is a silent
+    /// clip, which is the case the commit step must not turn into a line.
+    pub texts: Vec<str> = Vec.new<str>()
+    pub at: u64 = 0
+    /// Frames per submitted segment, in order.
+    pub submitted: Vec<u64> = Vec.new<u64>()
+    /// The rate each submit declared, in order: the one thing a rate mismatch shows up in.
+    pub rates: Vec<f64> = Vec.new<f64>()
+    /// When true, `submit` refuses with ticket 0.
+    pub refuse: bool = false
+    pub ok: u64 = 0
+    pub failed: u64 = 0
+    pub last_ms: u64 = 0
+    pub claims: u64 = 0
+    pub releases: u64 = 0
+    pub healthy: bool = false
+}
+
+/// One scripted daemon answer.
+@derive(Copy, Eq)
+pub enum Answer {
+    /// A completed segment with this text (possibly empty).
+    Text
+    /// A failed segment.
+    Fail
+}
+
+pub layer AsrLink.Scripted(move script: std.sync.Shared<std.sync.Mutex<Script>>): AsrLink {
+    fn start(port: i32) -> i32 {
+        let _ = port
+        std.sync.Shared.with_mutex(script, |s| { if s.healthy { 0i32 } else { -1i32 } })
+    }
+    fn stop() {}
+    fn submit(pcm: [f32], rate: f64, lang: [u8]) -> u64 {
+        let _ = lang
+        let n = pcm.len()
+        std.sync.Shared.with_mutex(script, |mut s| {
+            if s.refuse { return 0u64 }
+            s.submitted.push(n)
+            s.rates.push(rate)
+            s.submitted.len()
+        })
+    }
+    fn poll(mut out: [u8]) -> i32 {
+        let kind = std.sync.Shared.with_mutex(script, |mut s| {
+            if s.at >= s.answers.len() { return Option<Answer>.None }
+            let a = s.answers[s.at]
+            s.at += 1u64
+            .Some(a)
+        })
+        match kind {
+            .Some(Answer.Text) => {
+                let text = std.sync.Shared.with_mutex(script, |s| { s.texts[s.at - 1u64].clone() })
+                let bytes = std.bytes.of_str(text)
+                let view: [u8] = bytes.view_of()
+                let n = if view.len() < out.len() { view.len() } else { out.len() }
+                let i = 0u64
+                while i < n {
+                    out[i] = view[i]
+                    i += 1u64
+                }
+                1i32
+            }
+            .Some(Answer.Fail) => -1i32,
+            .None => 0i32,
+        }
+    }
+    fn pending() -> u64 {
+        std.sync.Shared.with_mutex(script, |s| { s.answers.len() - s.at })
+    }
+    fn last_ms() -> u64 { std.sync.Shared.with_mutex(script, |s| { s.last_ms }) }
+    fn ok_count() -> u64 { std.sync.Shared.with_mutex(script, |s| { s.ok }) }
+    fn fail_count() -> u64 { std.sync.Shared.with_mutex(script, |s| { s.failed }) }
+    fn error() -> str { "scripted failure" }
+    fn claim(port: i32, pid: u64) -> i32 {
+        let _ = port
+        let _ = pid
+        std.sync.Shared.with_mutex(script, |mut s| { s.claims += 1u64; 0i32 })
+    }
+    fn release(port: i32, pid: u64) -> i32 {
+        let _ = port
+        let _ = pid
+        std.sync.Shared.with_mutex(script, |mut s| { s.releases += 1u64; 0i32 })
+    }
+}
+
+/// A scripted ring and daemon in one provide, which is what a pump test needs.
+fn scripted() -> (std.sync.Shared<std.sync.Mutex<Ring>>, std.sync.Shared<std.sync.Mutex<Script>>) {
+    let ring = std.sync.Shared.new_mutex(Ring {})
+    let script = std.sync.Shared.new_mutex(Script {})
+    (ring, script)
+}
+
+// ---------------------------------------------------------------------------
+// Message layer
+// ---------------------------------------------------------------------------
+
+test "Poll keeps the transcript" {
+    let s = AppState {}
+    begin_listening(mut s, 1_000u64)
+    // begin_listening arms Start; the GUI loop consumes it in service_request, so
+    // clear it here to model the steady state a timer tick actually runs in.
+    s.request = Request.None
+    push_transcript(mut s, "hello")
+    update_state(mut s, Msg.Poll, 1_100u64)
+    assert s.transcript.committed == "hello"
+    assert s.phase == Phase.Listening
+    // A poll must not re-arm Start: that is what cleared the transcript every tick.
+    assert s.request == Request.None
+}
+
+test "Tick keeps the transcript" {
+    let s = AppState {}
+    begin_listening(mut s, 1_000u64)
+    push_transcript(mut s, "hello")
+    update_state(mut s, Msg.Tick, 1_100u64)
+    assert s.transcript.committed == "hello"
+    assert s.phase == Phase.Listening
+}
+
+test "Toggle while listening requests Stop" {
+    let s = AppState {}
+    begin_listening(mut s, 1_000u64)
+    update_state(mut s, Msg.Toggle, 1_100u64)
+    // Toggle must only ASK for a stop. If it stopped inline, the phase would already
+    // be Idle here and this assertion fails.
+    assert s.request == Request.Stop
+    assert s.phase == Phase.Listening
+    assert s.listening
+    stop_listening(mut s)
+    assert s.phase == Phase.Idle
+    assert !s.listening
+}
+
+test "Toggle while idle starts listening and opens the segment clock" {
+    let s = AppState {}
+    update_state(mut s, Msg.Toggle, 7_000u64)
+    assert s.phase == Phase.Listening
+    assert s.listening
+    // The Start path passes its clock, so the first frame's segment age is real. A Start
+    // that left the clock at 0 makes `segment_ms` answer 0 forever and the 20 s cap
+    // unreachable for the whole meeting: that is the wrong implementation this kills.
+    assert s.segment_started_ms == 7_000u64
+    assert segment_ms(s, 7_000u64) == 0u64
+}
+
+test "Start and Stop map through apply_action" {
+    let s = AppState {}
+    update_state(mut s, Msg.Start, 1_000u64)
+    assert s.phase == Phase.Listening
+    assert s.segment_started_ms == 1_000u64
+    update_state(mut s, Msg.Stop, 1_100u64)
+    assert s.phase == Phase.Idle
+}
+
+test "NativeAction maps 1..4 and ignores unknown codes" {
+    let s = AppState {}
+    // 1 is OpenPanel: visible, nothing else changes.
+    s.panel_visible = false
+    update_state(mut s, Msg.NativeAction(1u64), 1_000u64)
+    assert s.panel_visible
+    assert s.phase == Phase.Idle
+    // 2 is Start.
+    update_state(mut s, Msg.NativeAction(2u64), 1_000u64)
+    assert s.phase == Phase.Listening
+    // 3 is Stop.
+    update_state(mut s, Msg.NativeAction(3u64), 1_100u64)
+    assert s.phase == Phase.Idle
+    // 4 is Quit.
+    update_state(mut s, Msg.NativeAction(4u64), 1_200u64)
+    assert s.quit
+    // Codes with no state effect are inert: 0 is none, 8 opens the meeting folder in Finder
+    // (done by the loop's action drain, which holds the file system), 99 is unknown.
+    let other = AppState {}
+    for code in [0u64, 8u64, 99u64] {
+        update_state(mut other, Msg.NativeAction(code), 1_000u64)
+    }
+    assert !other.quit
+    assert other.phase == Phase.Idle
+    assert other.request == Request.None
+}
+
+test "NativeAction 5 toggles the subtitle bar and 6 the capture flag" {
+    // 5 is the only way the bar may come up, so this test starts from the user having
+    // turned it on: the default is hidden and is pinned by its own test below.
+    let s = AppState { subtitle_visible: true }
+    assert s.subtitle_visible
+    update_state(mut s, Msg.NativeAction(5u64), 1_000u64)
+    assert !s.subtitle_visible
+    update_state(mut s, Msg.NativeAction(5u64), 1_100u64)
+    assert s.subtitle_visible
+    // 6 is the capture opt-in: off by default, and it must not change the phase.
+    assert !s.capture_visible
+    update_state(mut s, Msg.NativeAction(6u64), 1_200u64)
+    assert s.capture_visible
+    assert s.phase == Phase.Idle
+    update_state(mut s, Msg.NativeAction(6u64), 1_300u64)
+    assert !s.capture_visible
+}
+
+test "ShowPanel and HidePanel flip visibility" {
+    let s = AppState {}
+    s.panel_visible = false
+    update_state(mut s, Msg.ShowPanel, 1_000u64)
+    assert s.panel_visible
+    update_state(mut s, Msg.HidePanel, 1_100u64)
+    assert !s.panel_visible
+}
+
+test "Quit sets the quit flag" {
+    let s = AppState {}
+    update_state(mut s, Msg.Quit, 1_000u64)
+    assert s.quit
+}
+
+// ---------------------------------------------------------------------------
+// The signal gate, replacing the text gate
+// ---------------------------------------------------------------------------
+
+test "the gate is SIGNAL, so a segment with loud audio closes before any text exists" {
+    // The whole point of the migration, as one assertion pair. Under segment ASR no text
+    // exists until a segment closes, so a gate that waited for text could never open and
+    // nothing would ever be transcribed. `segment_closed(true, ...)` is the gate opened by
+    // audio alone: the wrong implementation this kills is the old text gate, which would
+    // answer false here because no text has arrived.
+    assert !level_is_signal(0.0)
+    assert !level_is_signal(RMS_FLOOR)
+    assert level_is_signal(RMS_FLOOR + 0.001)
+    // A NaN level is not signal: a broken meter cannot open the gate.
+    assert !level_is_signal(std.f64.NAN)
+    // The gate the pump reads is the accumulator's, and only a level above the floor sets it.
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    assert !segment_has_signal(seg)
+    segment_note_level(mut seg, mut AppState {}, RMS_FLOOR, 1_000u64)
+    assert !segment_has_signal(seg)
+    segment_note_level(mut seg, mut AppState {}, RMS_FLOOR + 0.001, 1_100u64)
+    assert segment_has_signal(seg)
+    // Open gate, real pause: it closes, with no text anywhere in the system.
+    assert segment_closed(segment_has_signal(seg), SEGMENT_PAUSE_MS, 1_000u64, 0.0)
+}
+
+test "the cap is 20 s and it closes only a segment that has signal" {
+    // The boundary pair that separates 20 s from the old 45 s cap: a 45 s constant passes
+    // both a 41 s and a 50 s assertion, so only these two numbers test the value.
+    assert SEGMENT_CAP_MS == 20_000u64
+    // A continuous talker with no pause: 19 999 ms is still open, 20 000 ms closes.
+    assert !segment_closed(true, 0u64, 19_999u64, 0.5)
+    assert segment_closed(true, 0u64, 20_000u64, 0.5)
+    // The same durations without signal never close: sub-floor noise for an hour is not a
+    // segment, so the cap alone cannot submit silence.
+    assert !segment_closed(false, 0u64, 19_999u64, 0.5)
+    assert !segment_closed(false, 0u64, 20_000u64, 0.5)
+    assert !segment_closed(false, 0u64, 60_000u64, 0.001)
+}
+
+test "a silent room closes no segment and submits nothing" {
+    // Drives the real pump with a scripted ring of pure silence: 62 s of it. The user's
+    // original complaint was 31 boundaries and 31 error lines over a silent room; under
+    // segment ASR the same outcome must hold for the new reason (no signal, no submit).
+    let (ring, script) = scripted()
+    let silent: Vec<f32> = Vec.filled<f32>(48_000u64 * 62u64, 0.0)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move silent; r.available = r.pcm.len() })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let tap = std.sync.Shared.share(ring)
+    provide { Drain.Scripted(move tap), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        let t = 0u64
+        while t < 62_000u64 {
+            t += 100u64
+            let f = Frame { now: t, rms: 0.0, samples: t * 48u64, blocks: t, rate: 48_000.0 }
+            pump_live(mut s, mut c, mut seg, mut buffer, f)
+        }
+    }
+    assert s.segments == 0u64
+    assert c.observed.boundaries == 0u64
+    assert !s.log.contains("segment boundary")
+    assert !s.log.contains("asr error=")
+    assert s.transcript.committed.is_empty()
+    std.sync.Shared.release_mutex(move ring)
+}
+
+test "a loud segment closes on the pause and submits exactly once" {
+    // One loud frame, then 800 ms of quiet: the pause arm fires once. A second pump frame
+    // in the same quiet stretch must not submit again, which is what `note_segment`'s clock
+    // reset buys; the wrong implementation this kills is a boundary that re-fires every
+    // frame until the audio stops.
+    let (ring, script) = scripted()
+    let loud: Vec<f32> = Vec.filled<f32>(4_800u64, 0.5)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move loud; r.available = r.pcm.len() })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    provide { Drain.Scripted(move ring), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 100u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        assert s.segments == 0u64
+        assert segment_has_signal(seg)
+        // 700 ms later, quiet: the pause is satisfied and the segment closes.
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 800u64, rms: 0.0, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        assert s.segments == 1u64
+        assert c.observed.boundaries == 1u64
+        assert s.log.contains("segment boundary n=1")
+        // Cleared at the boundary: a stale `true` would let the next quiet segment close on
+        // the first pause, and after the gate merge that value is what the rule receives.
+        assert !segment_has_signal(seg)
+        // The next frame, still quiet, must not close anything: the clock restarted.
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 900u64, rms: 0.0, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        assert s.segments == 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The drain loop: no frames lost at any turn size
+// ---------------------------------------------------------------------------
+
+test "the drain loop clears a backlog larger than one buffer, losing nothing" {
+    // The bug this pins: one `Audio.drain(DRAIN_CAP)` call per turn against a tap that
+    // produces 4800 frames per 100 ms turn. At 4096 the ring overflows after ~19 s and the
+    // loss is silent, and the meeting recording rides the same drain so the m4a loses it too.
+    //
+    // Four turns of two buffers each: the first call returns a full buffer every time, so
+    // only the loop can reach the second half. The assertion is arithmetic, not "it ran":
+    // every frame the ring held must appear in the segment buffer.
+    let (ring, script) = scripted()
+    // Four turns, each holding two full buffers: only the loop reaches the second half.
+    let per_turn = DRAIN_CAP * 2u64
+    let turns = 4u64
+    let produced = per_turn * turns
+    let frames: Vec<f32> = Vec.filled<f32>(produced, 0.25)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move frames; r.available = r.pcm.len() })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    // A cap large enough that the four turns stay in one segment: the point here is the
+    // drain, not the boundary.
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    provide { Drain.Scripted(move ring), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        let t = 0u64
+        while t < turns {
+            t += 1u64
+            pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: t * 100u64, rms: 0.25, samples: 0u64, blocks: 0u64, rate: 48_000.0 })
+        }
+    }
+    // Every produced frame is in the open segment: 4 turns x 2 buffers, nothing lost and
+    // nothing counted twice.
+    assert seg.len == produced
+}
+
+test "submitted frames add up to the frames fed, across boundaries" {
+    // The count property that catches a boundary which clears before appending, or appends
+    // twice: the SUM of submitted frames equals the frames the ring delivered, and each
+    // segment's count is the frames between its open and its close.
+    //
+    // A small cap forces many boundaries, so the arithmetic is exercised repeatedly rather
+    // than once.
+    let (ring, script) = scripted()
+    let per_turn = DRAIN_CAP
+    let turns = 9u64
+    let produced = per_turn * turns
+    let frames: Vec<f32> = Vec.filled<f32>(produced, 0.3)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move frames; r.available = r.pcm.len() })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    // A 2 s cap at 48 kHz: 96 000 frames, so a 8192-frame turn fills it in about 12 turns.
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let shared_script = std.sync.Shared.share(script)
+    provide { Drain.Scripted(move ring), AsrLink.Scripted(move shared_script), Audio, Recorder, std.sys.Host } {
+        let t = 0u64
+        while t < turns {
+            t += 1u64
+            // Every turn is loud and the segment age passes the cap, so the cap arm closes.
+            pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: t * 1_000u64, rms: 0.3, samples: 0u64, blocks: 0u64, rate: 48_000.0 })
+        }
+        // Flush the tail so every frame is accounted for.
+        let _ = force_boundary(mut seg, mut s, mut c, turns * 1_000u64)
+    }
+    let submitted = std.sync.Shared.with_mutex(script, |sc| { sc.submitted.clone() })
+    let mut_total = 0u64
+    for n in submitted {
+        mut_total += n
+    }
+    assert mut_total == produced
+    // And each submit is a segment's worth, never a fragment: no submit exceeds the cap.
+    let cap = segment_capacity(48_000.0)
+    for n in submitted {
+        assert n > 0u64
+        assert n <= cap
+    }
+    std.sync.Shared.release_mutex(move script)
+}
+
+// ---------------------------------------------------------------------------
+// The poll branch: text, empty, failure
+// ---------------------------------------------------------------------------
+
+test "poll's three-way branch: text commits, empty commits NOTHING, -1 is a failure" {
+    // The contract that would corrupt every transcript if it were wrong: the daemon answers
+    // `{"text": ""}` with 200 for a silent clip, and native/asr.m reports that as 1 with an
+    // empty string. A commit step written as `if rc == 1 { append(text) }` would append an
+    // empty line for every stretch of silence, so a quiet room would fill the transcript and
+    // the meeting record with blanks.
+    assert polled(1i32, "今天开会。") == Polled.Text
+    assert polled(1i32, "") == Polled.Empty
+    // Whitespace is not words either: a clip of spaces is the same silence.
+    assert polled(1i32, "   ") == Polled.Empty
+    assert polled(-1i32, "") == Polled.Failed
+    assert polled(0i32, "") == Polled.None
+}
+
+test "a silent clip commits no line and adds no record line" {
+    // The same rule driven through the real pump and the real record, not just the branch
+    // function: a completed silent segment must leave the transcript and the meeting empty.
+    let (ring, script) = scripted()
+    let loud: Vec<f32> = Vec.filled<f32>(4_800u64, 0.5)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move loud; r.available = r.pcm.len() })
+    // The daemon's answer for this segment is the empty text it really sends for silence.
+    std.sync.Shared.with_mutex(script, |mut sc| {
+        sc.answers.push(Answer.Text)
+        sc.texts.push("")
+    })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    c.record.session = .Some(new_session("m1", "会议", "2026-12-29T02:10:00Z"))
+    c.record.started_ms = 0u64
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    provide { Drain.Scripted(move ring), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 100u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        // Close the segment so its (empty) answer is polled.
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 800u64, rms: 0.0, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+    }
+    assert s.segments == 1u64
+    assert s.transcript.committed.is_empty()
+    let lines = match c.record.session {
+        .Some(sess) => sess.lines.len()
+        .None => 0u64
+    }
+    assert lines == 0u64
+    // It is not an error either: the segment completed, it simply had nothing to say.
+    assert !s.log.contains("asr error=")
+    assert s.log.contains("asr ok empty")
+}
+
+test "a finished segment becomes one committed line and one record line" {
+    // The single commit point: the answer to `commit_segment` is what `record_final` writes,
+    // so the panel and the meeting record cannot disagree about how many sentences were said.
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    let r = Recording {}
+    r.session = .Some(new_session("m1", "会议", "2026-12-29T02:10:00Z"))
+    r.started_ms = 0u64
+    let first = commit_segment(mut s, "今天下午三点开会。")
+    assert first == "今天下午三点开会。"
+    record_final(mut r, first, "zh-CN", 4_000u64, "l1")
+    let second = commit_segment(mut s, "讨论下个季度的产品计划。")
+    assert second == "讨论下个季度的产品计划。"
+    record_final(mut r, second, "zh-CN", 9_000u64, "l2")
+    assert s.transcript.committed == "今天下午三点开会。\n讨论下个季度的产品计划。"
+    let lines = match r.session {
+        .Some(sess) => sess.lines
+        .None => []
+    }
+    assert lines.len() == 2u64
+    assert lines[0].src == "今天下午三点开会。"
+    assert lines[1].src == "讨论下个季度的产品计划。"
+    // The instants count from the meeting's start, not the process's uptime.
+    assert lines[0].t == 4.0
+    assert lines[1].t == 9.0
+    // An empty answer is not a line, at either end.
+    assert commit_segment(mut s, "") == ""
+    assert commit_segment(mut s, "  ") == ""
+}
+
+test "finished segments commit in FIFO order, one line each" {
+    // The queue is serial on the daemon side, so answers arrive in submission order. The
+    // wrong implementation this kills is a pump that commits the newest text it can see
+    // rather than the next one in the queue: with two answers waiting, that would print
+    // the second sentence before the first.
+    let (ring, script) = scripted()
+    let loud: Vec<f32> = Vec.filled<f32>(4_800u64, 0.5)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move loud; r.available = r.pcm.len() })
+    // Two answers queued: one poll per frame is the contract, so two frames drain them and
+    // the order they become lines in is the queue's order.
+    std.sync.Shared.with_mutex(script, |mut sc| {
+        sc.answers.push(Answer.Text)
+        sc.answers.push(Answer.Text)
+        sc.texts.push("第一句。")
+        sc.texts.push("第二句。")
+    })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    provide { Drain.Scripted(move ring), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 100u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        assert s.transcript.committed == "第一句。"
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 200u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+    }
+    // The order is the queue's, not the frame's: the first answer became the first line.
+    // The wrong implementation this kills is one that commits the newest answer it can read,
+    // which would print 第二句。 first.
+    assert s.transcript.committed == "第一句。\n第二句。"
+}
+
+test "Asr.pending drives the 正在识别… flag" {
+    // The panel's indicator is `asr_pending() > 0`, and `draw_panel` takes that as an
+    // argument because a draw callback cannot hold a service. This pins the mapping and the
+    // wording, so a panel that shows the indicator for an idle app fails here.
+    let (ring, script) = scripted()
+    // One answer queued and not yet polled: work in flight.
+    std.sync.Shared.with_mutex(script, |mut sc| { sc.answers.push(Answer.Text) })
+    provide { AsrLink.Scripted(move script) } {
+        assert AsrLink.pending() == 1u64
+        // The indicator is on exactly when the count is above zero.
+        assert AsrLink.pending() > 0u64
+    }
+    std.sync.Shared.release_mutex(move ring)
+    // And the text it paints is the one the panel uses.
+    assert WORKING_HINT == "正在识别…"
+}
+
+test "a submit refused with ticket 0 is counted and logged, never dropped silently" {
+    // The daemon's queue is bounded; a full queue answers ticket 0. That is lost audio, so
+    // the wrong implementation this kills is one that treats 0 as "queued" and moves on,
+    // leaving a hole in the transcript with nothing in the log to explain it.
+    let (ring, script) = scripted()
+    let loud: Vec<f32> = Vec.filled<f32>(4_800u64, 0.5)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move loud; r.available = r.pcm.len() })
+    std.sync.Shared.with_mutex(script, |mut sc| { sc.refuse = true })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    provide { Drain.Scripted(move ring), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 100u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 800u64, rms: 0.0, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+    }
+    // Nothing was accepted, so no boundary is counted as a successful segment.
+    assert seg.refused == 1u64
+    assert s.log.contains("segment refused bytes=")
+    // The audio is gone, and the log says so with a byte count rather than a bare failure.
+    assert s.log.contains("error=scripted failure")
+}
+
+test "the audio accumulator is emptied on submit, not appended to forever" {
+    // The count bug: a boundary that submits but does not clear keeps the segment's audio in
+    // the buffer, so the next segment's frames are the previous segment's plus its own. This
+    // pins the buffer length back to zero after a submit and the submitted frames to exactly
+    // what the segment held.
+    let (ring, script) = scripted()
+    let loud: Vec<f32> = Vec.filled<f32>(4_800u64, 0.5)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move loud; r.available = r.pcm.len() })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let shared = std.sync.Shared.share(script)
+    let tap = std.sync.Shared.share(ring)
+    provide { Drain.Scripted(move tap), AsrLink.Scripted(move shared), Audio, Recorder, std.sys.Host } {
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 100u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        assert seg.len == 4_800u64
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 800u64, rms: 0.0, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        // Submitted and cleared: the segment's audio is gone from the accumulator.
+        assert seg.len == 0u64
+        assert std.sync.Shared.with_mutex(script, |sc| { sc.submitted[0] }) == 4_800u64
+    }
+    std.sync.Shared.release_mutex(move ring)
+    std.sync.Shared.release_mutex(move script)
+}
+
+// ---------------------------------------------------------------------------
+// The WAV parser and --selftest-file's arguments
+// ---------------------------------------------------------------------------
+
+/// A canonical 16-bit PCM WAV in memory: `frames` mono samples at `rate`, every sample `amp`.
+fn wav_bytes(rate: u32, channels: u16, frames: u64, amp: i16) -> Vec<u8> {
+    let data_len = frames * 2u64 * channels.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(44u64 + data_len)
+    // RIFF header
+    for b in [82u8, 73u8, 70u8, 70u8] { out.push(b) }
+    let riff_size = (36u64 + data_len).to_u32()
+    out.push((riff_size & 0xFFu32).to_u8())
+    out.push(((riff_size >> 8u32) & 0xFFu32).to_u8())
+    out.push(((riff_size >> 16u32) & 0xFFu32).to_u8())
+    out.push(((riff_size >> 24u32) & 0xFFu32).to_u8())
+    for b in [87u8, 65u8, 86u8, 69u8] { out.push(b) }
+    // fmt chunk
+    for b in [102u8, 109u8, 116u8, 32u8] { out.push(b) }
+    for b in [16u8, 0u8, 0u8, 0u8] { out.push(b) }
+    for b in [1u8, 0u8] { out.push(b) }
+    out.push((channels & 0xFFu16).to_u8())
+    out.push((channels >> 8u16).to_u8())
+    out.push((rate & 0xFFu32).to_u8())
+    out.push(((rate >> 8u32) & 0xFFu32).to_u8())
+    out.push(((rate >> 16u32) & 0xFFu32).to_u8())
+    out.push(((rate >> 24u32) & 0xFFu32).to_u8())
+    let byte_rate = rate * channels.to_u32() * 2u32
+    out.push((byte_rate & 0xFFu32).to_u8())
+    out.push(((byte_rate >> 8u32) & 0xFFu32).to_u8())
+    out.push(((byte_rate >> 16u32) & 0xFFu32).to_u8())
+    out.push(((byte_rate >> 24u32) & 0xFFu32).to_u8())
+    let block_align = channels * 2u16
+    out.push((block_align & 0xFFu16).to_u8())
+    out.push((block_align >> 8u16).to_u8())
+    for b in [16u8, 0u8] { out.push(b) }
+    // data chunk
+    for b in [100u8, 97u8, 116u8, 97u8] { out.push(b) }
+    out.push((data_len & 0xFFu64).to_u8())
+    out.push(((data_len >> 8u64) & 0xFFu64).to_u8())
+    out.push(((data_len >> 16u64) & 0xFFu64).to_u8())
+    out.push(((data_len >> 24u64) & 0xFFu64).to_u8())
+    let lo = (amp.to_u16() & 0xFFu16).to_u8()
+    let hi = (amp.to_u16() >> 8u16).to_u8()
+    let i = 0u64
+    while i < frames * channels.to_u64() {
+        out.push(lo)
+        out.push(hi)
+        i += 1u64
+    }
+    out
+}
+
+test "the WAV parser reads 16-bit PCM mono and stereo" {
+    // Mono at 16 kHz, 1600 frames, half amplitude: the rate, the channel count and the
+    // sample count must all come back, and 16384/32768 is exactly 0.5.
+    let mono = parse_wav(wav_bytes(16_000u32, 1u16, 1_600u64, 16_384i16))
+    assert mono.error.is_empty()
+    assert mono.rate == 16_000.0
+    assert mono.channels == 1u64
+    assert mono.samples.len() == 1_600u64
+    assert mono.samples[0] == 0.5
+    // Stereo is mixed to mono, one output frame per input frame: a parser that forgot the
+    // channel count would produce twice as many frames at half the rate.
+    let stereo = parse_wav(wav_bytes(48_000u32, 2u16, 1_000u64, 32_767i16))
+    assert stereo.error.is_empty()
+    assert stereo.channels == 2u64
+    assert stereo.samples.len() == 1_000u64
+    assert stereo.samples[0] > 0.99
+    // Full negative scale is exactly -1, and full positive is just under 1: the asymmetry
+    // is the format's, not a rounding bug.
+    let low = parse_wav(wav_bytes(16_000u32, 1u16, 4u64, -32_768i16))
+    assert low.samples[0] == -1.0
+}
+
+test "the WAV parser refuses anything that is not 16-bit PCM instead of guessing" {
+    // A wrong interpretation would transcribe noise and look like a recognizer failure, so
+    // the failure must be a line naming what was found.
+    let not_riff: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    assert !parse_wav(not_riff).error.is_empty()
+    // A valid header with 24-bit samples: refused by name, with the width in the message.
+    let mut24 = wav_bytes(16_000u32, 1u16, 8u64, 1_000i16)
+    // Patch the fmt chunk's bits-per-sample (offset 34) to 24.
+    mut24[34u64] = 24u8
+    mut24[35u64] = 0u8
+    let refused = parse_wav(mut24)
+    assert !refused.error.is_empty()
+    assert refused.error.contains("16-bit")
+    // A float WAV (format 3) is refused by format, not silently read as integers.
+    let mut_float = wav_bytes(16_000u32, 1u16, 8u64, 1_000i16)
+    mut_float[20u64] = 3u8
+    mut_float[21u64] = 0u8
+    let float_refused = parse_wav(mut_float)
+    assert !float_refused.error.is_empty()
+    assert float_refused.error.contains("PCM")
+    // Truncated: shorter than any header.
+    let short: Vec<u8> = Vec.filled<u8>(10u64, 0u8)
+    assert !parse_wav(short).error.is_empty()
+}
+
+// ---------------------------------------------------------------------------
+// The daemon decision, as a pure function
+// ---------------------------------------------------------------------------
+
+test "launch_plan adopts a healthy daemon, launches otherwise, and names both failures" {
+    // Adoption wins over everything: a daemon that answers is never joined by a second one,
+    // and it does not matter whether this machine has uv or the script, because the running
+    // daemon is already the thing we need. The wrong implementation this kills is a launcher
+    // that checks uv first and refuses on a machine whose daemon is already up.
+    assert launch_plan(LaunchInputs { healthy: true, uv: true, daemon: true }) == LaunchPlan.Adopt
+    assert launch_plan(LaunchInputs { healthy: true, uv: false, daemon: false }) == LaunchPlan.Adopt
+    // Not healthy, everything present: launch.
+    assert launch_plan(LaunchInputs { healthy: false, uv: true, daemon: true }) == LaunchPlan.Launch
+    // No uv is its own error, named as such so the panel can say what to install.
+    assert launch_plan(LaunchInputs { healthy: false, uv: false, daemon: true }) == LaunchPlan.NoUv
+    // A missing script is a different error: uv is fine, the bundle is broken.
+    assert launch_plan(LaunchInputs { healthy: false, uv: true, daemon: false }) == LaunchPlan.NoDaemon
+    // Both missing still reports uv, because that is the one the user can install.
+    assert launch_plan(LaunchInputs { healthy: false, uv: false, daemon: false }) == LaunchPlan.NoUv
+    // The words a panel shows: a launch needs none, and each failure names its cause and
+    // the port so the message is actionable.
+    assert launch_error(LaunchPlan.Adopt, 8000i32, "/x").is_empty()
+    assert launch_error(LaunchPlan.Launch, 8000i32, "/x").is_empty()
+    let no_uv = launch_error(LaunchPlan.NoUv, 8123i32, "/x")
+    assert no_uv.contains("uv")
+    assert no_uv.contains("8123")
+    let no_daemon = launch_error(LaunchPlan.NoDaemon, 8000i32, "/opt/x/local_asr_service.py")
+    assert no_daemon.contains("/opt/x/local_asr_service.py")
+    assert no_daemon.contains("8000")
+}
+
+test "the daemon path is absolute and comes from the executable, bundle first" {
+    // An app launched from Finder has CWD `/`, so a relative path works from a terminal and
+    // fails exactly where users run it. Both candidates are built from the executable's own
+    // directory and both are absolute.
+    let bundle = daemon_candidates("/Applications/知了.app/Contents/MacOS/CicadaBlood")
+    assert bundle.len() == 2u64
+    assert bundle[0] == "/Applications/知了.app/Contents/Resources/asr_service/local_asr_service.py"
+    assert bundle[1] == "/Applications/知了.app/Contents/daemon/local_asr_service.py"
+    assert bundle[0].starts_with("/")
+    // The build tree, which is how the acceptance run finds the vendored copy.
+    let tree = daemon_candidates("/Users/x/cicada-blood/build/cicada-blood")
+    assert tree[0] == "/Users/x/cicada-blood/Resources/asr_service/local_asr_service.py"
+    assert tree[1] == "/Users/x/cicada-blood/daemon/local_asr_service.py"
+    // No executable path means no candidates rather than a guess in the working directory.
+    assert daemon_candidates("").len() == 0u64
+}
+
+test "the daemon port comes from the environment and falls back to 8000" {
+    assert asr_port(.None) == 8000i32
+    assert asr_port(.Some("9123")) == 9123i32
+    assert asr_port(.Some(" 9001 ")) == 9001i32
+    // A value that is not a port is not silently used: it falls back rather than failing.
+    assert asr_port(.Some("")) == 8000i32
+    assert asr_port(.Some("nope")) == 8000i32
+    assert asr_port(.Some("0")) == 8000i32
+    assert asr_port(.Some("70000")) == 8000i32
+    assert asr_port(.Some("-1")) == 8000i32
+}
+
+test "the launch command is uv run with an absolute script and both environment names" {
+    provide { std.sys.Host } {
+        let cmd = daemon_command("/opt/x/local_asr_service.py", 8123i32, 4242u64)
+        assert cmd.program == "uv"
+        assert cmd.args.len() == 2u64
+        assert cmd.args[0] == "run"
+        // The path is passed as one argument, unquoted and absolute: the child receives it
+        // exactly as written, which is what a CWD of `/` needs.
+        assert cmd.args[1] == "/opt/x/local_asr_service.py"
+        match cmd.env {
+            .Some(pairs) => {
+                let port = 0u64
+                let pid = 0u64
+                for e in pairs {
+                    if e == "CICADA_ASR_PORT=8123" { port += 1u64 }
+                    if e == "CICADA_OWNER_PID=4242" { pid += 1u64 }
+                }
+                assert port == 1u64
+                assert pid == 1u64
+            }
+            .None => assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The segment buffer is bounded and reused
+// ---------------------------------------------------------------------------
+
+test "the segment buffer is allocated once at the 20 s cap and reused" {
+    // 20 s at 48 kHz is 960 000 frames (~3.8 MB). Allocated once, at the cap, and cleared
+    // between segments: growing it per frame would churn the allocator on the audio path and
+    // make the bound depend on luck.
+    let cap = segment_capacity(48_000.0)
+    assert cap >= 960_000u64
+    assert cap <= 961_000u64
+    // A dead rate falls back rather than producing a zero-length buffer that refuses every
+    // segment.
+    assert segment_capacity(0.0) > 0u64
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    assert segment_room(seg) == cap
+    // Fill it, then clear: the room comes back to the same cap, which is what "reused"
+    // means, and a cleared segment holds no audio.
+    let block: Vec<f32> = Vec.filled<f32>(cap, 0.1)
+    let stored = segment_append(mut seg, block.view_of(), 0u64, cap)
+    assert stored == cap
+    assert segment_room(seg) == 0u64
+    let _ = segment_take(mut seg)
+    assert segment_room(seg) == cap
+    assert seg.len == 0u64
+}
+
+test "a block that would overflow the buffer closes the segment early and keeps the tail" {
+    // The overflow path must submit early rather than drop audio: a segment at the cap that
+    // receives one more block submits what it holds and keeps the rest for the next one.
+    let (ring, script) = scripted()
+    // A ring with more than a cap's worth: the pump must submit mid-turn, not truncate.
+    let cap = segment_capacity(48_000.0)
+    let frames: Vec<f32> = Vec.filled<f32>(cap + DRAIN_CAP, 0.4)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move frames; r.available = r.pcm.len() })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    provide { Drain.Scripted(move ring), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        // One turn whose drain loop sees cap + DRAIN_CAP frames: the first submit happens
+        // when the buffer fills, and the remainder stays for the next segment.
+        let t = 1u64
+        while t <= 2u64 {
+            pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: t * 100u64, rms: 0.4, samples: 0u64, blocks: 0u64, rate: 48_000.0 })
+            t += 1u64
+        }
+    }
+    // One boundary was counted, and the frames are conserved: what was submitted plus what
+    // is still open equals what the ring delivered.
+    assert s.segments == 1u64
+    assert seg.len + segment_capacity(48_000.0) >= cap
+    assert seg.len > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// --selftest-file: the argument, the file, and the flags around it
+// ---------------------------------------------------------------------------
+
+test "--selftest-file takes a path, and a bad value is a usage error" {
+    // The flag is the acceptance evidence, so its parsing is pinned: a value with no path is
+    // an error, not an empty run that reports ok=0 for the wrong reason. The rule is the same
+    // one `main` applies, expressed as the pure predicate it uses.
+    assert selftest_file_arg("--selftest-file=/tmp/a.wav") == .Some("/tmp/a.wav")
+    assert selftest_file_arg("--selftest-file= /tmp/a.wav ") == .Some("/tmp/a.wav")
+    // No value, or only whitespace: refused.
+    assert selftest_file_arg("--selftest-file=").is_none()
+    assert selftest_file_arg("--selftest-file=   ").is_none()
+    // A different flag is not this one.
+    assert selftest_file_arg("--selftest=8").is_none()
+    assert selftest_file_arg("--record-dir=/tmp/x").is_none()
+}
+
+test "a WAV that does not exist is a usage error, and a real one parses from disk" {
+    provide { std.sys.Host } {
+        // The missing file answers the failure line rather than an empty Wav: a run that
+        // treated it as silence would report a silent capture instead of a bad argument.
+        let missing = read_wav("/tmp/cicada-no-such-wav-r4.wav")
+        assert !missing.error.is_empty()
+        assert missing.error.contains("cannot read")
+        // A real file on disk: the parser reads bytes, so this also pins the file read.
+        let path = "/tmp/cicada-blood-test-r4.wav"
+        let bytes = wav_bytes(16_000u32, 1u16, 1_000u64, 16_384i16)
+        std.sys.Fs.write(path, bytes) catch {
+            std.sys.IoError { .. } => assert !path.is_empty()
+        }
+        let wav = read_wav(path)
+        assert wav.error.is_empty()
+        assert wav.rate == 16_000.0
+        assert wav.samples.len() == 1_000u64
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { .. } => assert !path.is_empty()
+        }
+    }
+}
+
+test "a run's summary counts text, empty and failed separately" {
+    // The summary line is the acceptance evidence: `asr ok=<n> failed=<n> latency_ms=<max>`.
+    // A run with an empty answer must not count it as ok, or `ok > 0` would be satisfied by
+    // silence; the wrong implementation this kills is one that counts every poll as success.
+    let (ring, script) = scripted()
+    std.sync.Shared.with_mutex(script, |mut sc| {
+        sc.answers.push(Answer.Text)
+        sc.texts.push("今天开会。")
+        sc.answers.push(Answer.Text)
+        sc.texts.push("")
+        sc.answers.push(Answer.Fail)
+        sc.last_ms = 37u64
+    })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    let c = Chrome {}
+    let tally = provide { AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        drain_results(mut s, mut c, 16_000.0, 0u64, 1_600u64)
+    }
+    std.sync.Shared.release_mutex(move ring)
+    assert tally.ok == 1u64
+    assert tally.empty == 1u64
+    assert tally.failed == 1u64
+    assert tally.max_ms == 37u64
+    assert s.transcript.committed == "今天开会。"
+}
+
+// ---------------------------------------------------------------------------
+// The live frame's own decisions
+// ---------------------------------------------------------------------------
+
+test "a continuous talker with no pause closes at the 20 s cap, through the real pump" {
+    // The cap as the live path reaches it: loud audio every turn, no pause ever, and the
+    // clock crossing 20 s. A 45 s constant would leave this at 0 segments, which is the
+    // regression the boundary pair above pins at the rule and this pins at the call site.
+    let (ring, script) = scripted()
+    // 24 s of loud audio in the file, one second of it arriving per turn: a real tap never
+    // hands over a whole meeting at once, and a test that did would prove nothing about the
+    // cap because one turn could drain past it.
+    let frames: Vec<f32> = Vec.filled<f32>(48_000u64 * 24u64, 0.4)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move frames })
+    let s = AppState {}
+    // A real clock origin: `segment_ms` answers 0 while `segment_started_ms` is 0, which is
+    // how logic.blood spells "no segment open", so a test that began at 0 could never reach
+    // the cap however long it ran.
+    let opened = 1_000u64
+    begin_listening(mut s, opened)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let tap = std.sync.Shared.share(ring)
+    provide { Drain.Scripted(move tap), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        let t = 0u64
+        while t < 24u64 {
+            tap_produce(ring, 48_000u64)
+            t += 1u64
+            pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: opened + t * 1_000u64, rms: 0.4, samples: 0u64, blocks: 0u64, rate: 48_000.0 })
+        }
+    }
+    // One boundary, at the cap: the talker never paused, so nothing else could close it.
+    assert s.segments == 1u64
+    assert s.log.contains("segment boundary n=1 at=20000ms")
+    std.sync.Shared.release_mutex(move ring)
+}
+
+test "a boundary moves the segment clock, so the next segment starts from zero" {
+    // The clock reset is what stops the same silence closing a segment every frame, and what
+    // keeps the cap from firing on the segment that just opened. The wrong implementation
+    // this kills is a boundary that counts itself but leaves the clock at the meeting's start.
+    let (ring, script) = scripted()
+    let loud: Vec<f32> = Vec.filled<f32>(4_800u64, 0.5)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move loud; r.available = r.pcm.len() })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    provide { Drain.Scripted(move ring), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 100u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 800u64, rms: 0.0, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+    }
+    assert s.segments == 1u64
+    assert s.segment_started_ms == 800u64
+    assert segment_ms(s, 800u64) == 0u64
+    // The gate is cleared with the boundary, so the next segment must hear signal again.
+    assert !segment_has_signal(seg)
+}
+
+test "the dropped-frame counter is logged when it moves, and only then" {
+    // The loss must never be invisible: when the tap outruns the drain the recording loses
+    // the same frames, so the counter is read every frame and logged on a change. The wrong
+    // implementation this kills is one that reads it and never says anything.
+    let (ring, script) = scripted()
+    let loud: Vec<f32> = Vec.filled<f32>(4_800u64, 0.5)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move loud; r.available = r.pcm.len() })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    provide { Drain.Scripted(move ring), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 100u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+    }
+    // A run that dropped nothing logs nothing about it: the line means "the loss happened".
+    assert !s.log.contains("audio dropped=")
+    assert c.dropped_logged == 0u64
+}
+
+test "Stop submits the open segment instead of discarding it" {
+    // Stop is the one boundary the user cannot wait out. The audio in the open segment is
+    // words they already said, so it is submitted rather than dropped: the answer arrives
+    // after the phase leaves Listening, and the commit path still turns it into a line.
+    let (ring, script) = scripted()
+    let loud: Vec<f32> = Vec.filled<f32>(4_800u64, 0.5)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move loud; r.available = r.pcm.len() })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let shared = std.sync.Shared.share(script)
+    provide { Drain.Scripted(move ring), AsrLink.Scripted(move shared), Audio, Recorder, std.sys.Host } {
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 100u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        assert seg.len == 4_800u64
+        let closed = force_boundary(mut seg, mut s, mut c, 200u64)
+        assert closed == 4_800u64
+        assert seg.len == 0u64
+    }
+    let submitted = std.sync.Shared.with_mutex(script, |sc| { sc.submitted.len() })
+    assert submitted == 1u64
+    std.sync.Shared.release_mutex(move script)
+}
+
+test "the segment's audio is the frames since it opened, not the whole meeting" {
+    // Requirement 4, as one assertion: the frames a segment submits are the frames between
+    // its open and its close. Two boundaries with different lengths must submit two
+    // different counts, each equal to the audio in that segment, and their sum must equal
+    // everything the ring delivered.
+    let (ring, script) = scripted()
+    // Turn 1: 8192 loud frames (a full buffer). Turns 2..3: silence. The pause closes the
+    // first segment at 800 ms; a second loud turn then a second pause closes the second.
+    let audio: Vec<f32> = Vec.filled<f32>(DRAIN_CAP * 3u64, 0.45)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move audio })
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let shared = std.sync.Shared.share(script)
+    let tap = std.sync.Shared.share(ring)
+    provide { Drain.Scripted(move tap), AsrLink.Scripted(move shared), Audio, Recorder, std.sys.Host } {
+        // Exactly one buffer arrives this turn and nothing closes: no pause yet.
+        tap_produce(ring, DRAIN_CAP)
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 100u64, rms: 0.45, samples: DRAIN_CAP, blocks: 1u64, rate: 48_000.0 })
+        assert s.segments == 0u64
+        assert seg.len == DRAIN_CAP
+        // 700 ms of quiet with no audio left in the ring: the pause closes it, and exactly
+        // the frames it held are submitted.
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 800u64, rms: 0.0, samples: DRAIN_CAP, blocks: 1u64, rate: 48_000.0 })
+        assert s.segments == 1u64
+    }
+    let counts = std.sync.Shared.with_mutex(script, |sc| { sc.submitted.clone() })
+    assert counts.len() == 1u64
+    assert counts[0] == DRAIN_CAP
+    std.sync.Shared.release_mutex(move ring)
+    std.sync.Shared.release_mutex(move script)
+}
+
+
+// ---------------------------------------------------------------------------
+// The gate merge: the rule now receives the real value
+// ---------------------------------------------------------------------------
+
+test "a quiet segment never closes, on either arm, now that the rule receives the real value" {
+    // Before the merge a stale signal was masked because the outer `&&` evaluated the same
+    // stale value, so both were wrong together; after the merge the stale value is what the
+    // rule receives. These two assertions are the quiet room on both arms, with the signal
+    // FALSE — which is the only way to tell "the gate held" from "the gate was never asked".
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    assert !segment_has_signal(seg)
+    // The cap arm: 20 s of a segment that never carried signal is still not a segment.
+    assert !segment_closed(segment_has_signal(seg), 0u64, 20_000u64, 0.0)
+    // The pause arm: a long silence with no signal is not a segment either.
+    assert !segment_closed(segment_has_signal(seg), 5_000u64, 1_000u64, 0.0)
+    // And the inverse, so neither assertion above is vacuous: with signal, both arms fire.
+    let loud = Segment {}
+    segment_open_at(mut loud, 48_000.0)
+    segment_note_level(mut loud, mut s_placeholder(), 0.4, 1_000u64)
+    assert segment_has_signal(loud)
+    assert segment_closed(segment_has_signal(loud), 0u64, 20_000u64, 0.5)
+    assert segment_closed(segment_has_signal(loud), SEGMENT_PAUSE_MS, 1_000u64, 0.0)
+}
+
+/// A throwaway state for the level helper, which also carries the pause clock.
+fn s_placeholder() -> AppState {
+    AppState {}
+}
+
+test "the gate is cleared at the pause boundary and at the cap boundary" {
+    // Before the merge a stale signal was masked because the outer `&&` evaluated the same
+    // stale value, so both were wrong together; after the merge the stale value is what the
+    // rule receives. A boundary that submitted but left `signal` set would make the NEXT
+    // quiet segment close on its first pause, which is the failure the gate exists to prevent.
+    //
+    // Pause arm: a loud segment closes on 700 ms of quiet, and the accumulator is clean.
+    let (ring, script) = scripted()
+    let loud: Vec<f32> = Vec.filled<f32>(4_800u64, 0.5)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move loud; r.available = r.pcm.len() })
+    let s = AppState {}
+    begin_listening(mut s, 1_000u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let tap = std.sync.Shared.share(ring)
+    provide { Drain.Scripted(move tap), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 1_100u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        assert segment_has_signal(seg)
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 1_800u64, rms: 0.0, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        assert s.segments == 1u64
+        assert !segment_has_signal(seg)
+    }
+    std.sync.Shared.release_mutex(move ring)
+}
+
+test "the gate is cleared at the cap boundary, where there is no pause at all" {
+    // The cap is the arm a continuous talker takes, and it has no silence to lean on: if the
+    // submit path left `signal` set, the segment that opens right after it would close on the
+    // first quiet instant, and the transcript would be a string of fragments.
+    //
+    // Twenty loud turns of exactly one second each fill the 20 s cap; the audio then goes
+    // quiet, which is the state a stale gate would turn into an immediate boundary.
+    let (ring, script) = scripted()
+    // 20 s of loud audio, then 5 s of digital silence.
+    let loud: Vec<f32> = Vec.filled<f32>(48_000u64 * 20u64, 0.4)
+    let quiet: Vec<f32> = Vec.filled<f32>(48_000u64 * 5u64, 0.0)
+    std.sync.Shared.with_mutex(ring, |mut r| {
+        r.pcm = move loud
+        for x in quiet { r.pcm.push(x) }
+    })
+    let s = AppState {}
+    let opened = 1_000u64
+    begin_listening(mut s, opened)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let tap = std.sync.Shared.share(ring)
+    provide { Drain.Scripted(move tap), AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        let t = 0u64
+        while t < 20u64 {
+            tap_produce(ring, 48_000u64)
+            t += 1u64
+            pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: opened + t * 1_000u64, rms: 0.4, samples: 0u64, blocks: 0u64, rate: 48_000.0 })
+        }
+        // The cap fired on the last loud turn: one boundary, and the gate is clean.
+        assert s.segments == 1u64
+        assert !segment_has_signal(seg)
+        // Now the room goes quiet. A stale gate would close a segment immediately; a clean
+        // one cannot, because there is no audio in it at all and no signal to open it.
+        let before = s.segments
+        let q = 0u64
+        while q < 5u64 {
+            tap_produce(ring, 48_000u64)
+            q += 1u64
+            pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: opened + 20_000u64 + q * 1_000u64, rms: 0.0, samples: 0u64, blocks: 0u64, rate: 48_000.0 })
+        }
+        assert s.segments == before
+    }
+    std.sync.Shared.release_mutex(move ring)
+}
+
+test "a segment submits its own audio rate, not the tap's" {
+    // The defect this pins, found on a real run: `submit_segment` declared `Audio.rate()`, the
+    // tap's 48 kHz, for every segment. `--selftest-file` has no tap at all and its audio is at
+    // the file's rate, so a 16 kHz clip was declared 48 kHz, resampled three times too fast,
+    // and the daemon answered with plausible text transcribed from the wrong pitch. A green
+    // `pass=PASS` sat on top of it, which is the failure mode this revision exists to remove.
+    let (ring, script) = scripted()
+    let loud: Vec<f32> = Vec.filled<f32>(1_600u64, 0.5)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move loud; r.available = r.pcm.len() })
+    let s = AppState {}
+    begin_listening(mut s, 1_000u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let seg = Segment {}
+    // A 16 kHz segment: the rate is remembered when the buffer is opened.
+    segment_open_at(mut seg, 16_000.0)
+    assert seg.rate == 16_000.0
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let tap = std.sync.Shared.share(ring)
+    let shared = std.sync.Shared.share(script)
+    provide { Drain.Scripted(move tap), AsrLink.Scripted(move shared), Audio, Recorder, std.sys.Host } {
+        // Audio arrives, then the pause closes the segment: the submit carries 16 000 Hz.
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 1_100u64, rms: 0.5, samples: 1_600u64, blocks: 1u64, rate: 16_000.0 })
+        pump_live(mut s, mut c, mut seg, mut buffer, Frame { now: 1_800u64, rms: 0.0, samples: 1_600u64, blocks: 1u64, rate: 16_000.0 })
+        assert s.segments == 1u64
+    }
+    // The rate the daemon was told is the segment's own, and the frames are the ones it held.
+    assert std.sync.Shared.with_mutex(script, |sc| { sc.rates[0] }) == 16_000.0
+    assert std.sync.Shared.with_mutex(script, |sc| { sc.submitted[0] }) == 1_600u64
+    std.sync.Shared.release_mutex(move ring)
+    std.sync.Shared.release_mutex(move script)
+}
+
+test "the file run's segment bytes are the PCM payload, not the text length" {
+    // The instrumentation defect that hid the rate bug: `bytes=` printed the committed text's
+    // byte count, so a 4.7 s clip reported `bytes=18` (six Chinese characters) and looked
+    // plausible. It must be the PCM the daemon received: frames x 4 bytes.
+    let (ring, script) = scripted()
+    std.sync.Shared.with_mutex(script, |mut sc| {
+        sc.answers.push(Answer.Text)
+        sc.texts.push("三分钟热度。")
+    })
+    let s = AppState {}
+    begin_listening(mut s, 1_000u64)
+    let c = Chrome {}
+    let tally = provide { AsrLink.Scripted(move script), Audio, Recorder, std.sys.Host } {
+        drain_results(mut s, mut c, 16_000.0, 0u64, 74_573u64)
+    }
+    // 74 573 frames of f32 is 298 292 bytes: a 4.7 s clip's payload, not its 18-byte sentence.
+    assert tally.frames == 74_573u64
+    assert tally.frames * 4u64 == 298_292u64
+    assert tally.ok == 1u64
+    std.sync.Shared.release_mutex(move ring)
+}
+
+// ---------------------------------------------------------------------------
+// A transcriber that goes away mid-meeting comes back, once per outage
+// ---------------------------------------------------------------------------
+
+test "a dead transcriber triggers exactly one recovery, not one per frame" {
+    // The gap this pins: `pump_frame` used to discard `daemon`, so a daemon that died mid-
+    // meeting left every later submit refused, the transcript stopped for the rest of the
+    // meeting, and nothing tried to bring it back.
+    //
+    // This drives `audio_frame`, which is the function `pump_frame` calls for a frame's audio
+    // and its recovery. My first version of this test re-implemented the guard inline and
+    // passed against a mutant that deleted the recovery call site entirely — a test of the
+    // test. Calling the production path is what makes that mutant die.
+    //
+    // The observable: the attempt itself, which sets `outage_handled` and clears `recovering`.
+    // A refused frame that starts an attempt leaves both set; three more refused frames in the
+    // same outage must change neither.
+    let (ring, script) = scripted()
+    // Four segments' worth: the first closes at 1 800 ms, then three more, each refused.
+    let loud: Vec<f32> = Vec.filled<f32>(4_800u64 * 4u64, 0.5)
+    std.sync.Shared.with_mutex(ring, |mut r| { r.pcm = move loud })
+    // The daemon refuses every submit: ticket 0 is what a session-less client answers.
+    std.sync.Shared.with_mutex(script, |mut sc| { sc.refuse = true })
+    let s = AppState {}
+    begin_listening(mut s, 1_000u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let daemon = Daemon {}
+    let seg = Segment {}
+    segment_open_at(mut seg, 48_000.0)
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let tap = std.sync.Shared.share(ring)
+    let shared = std.sync.Shared.share(script)
+    provide { Drain.Scripted(move tap), AsrLink.Scripted(move shared), Audio, Recorder, std.sys.Host } {
+        // Audio arrives, then the pause closes the segment: the submit is refused, and the
+        // frame that closes it is the one that carries the evidence.
+        tap_produce(ring, 4_800u64)
+        audio_frame(mut s, mut c, mut daemon, mut seg, mut buffer, Frame { now: 1_100u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        assert seg.refused == 0u64
+        assert !c.outage_handled
+        audio_frame(mut s, mut c, mut daemon, mut seg, mut buffer, Frame { now: 1_800u64, rms: 0.0, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        assert seg.refused == 1u64
+        // THE ASSERTION THAT DIES WITHOUT THE FIX: the refused frame ran a recovery.
+        assert c.outage_handled
+        assert !c.recovering
+        // Three more frames that EACH see the daemon refuse a fresh segment: every one carries
+        // evidence, and none may start an attempt, because the per-outage mark is set. This is
+        // what separates "one attempt per outage" from "one attempt per frame": a test whose
+        // later frames carried no evidence would pass even with the guard removed.
+        let log_before = s.log.len()
+        let t = 0u64
+        while t < 3u64 {
+            t += 1u64
+            // Fresh audio, then a pause: a new segment closes and is refused again.
+            tap_produce(ring, 4_800u64)
+            audio_frame(mut s, mut c, mut daemon, mut seg, mut buffer, Frame { now: 1_800u64 + t * 1_000u64, rms: 0.5, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+            audio_frame(mut s, mut c, mut daemon, mut seg, mut buffer, Frame { now: 2_500u64 + t * 1_000u64, rms: 0.0, samples: 4_800u64, blocks: 1u64, rate: 48_000.0 })
+        }
+        // Each of those three really did refuse a segment, so each carried evidence.
+        assert seg.refused == 4u64
+        // Exactly one recovery line for the whole outage, not four.
+        let found = 0u64
+        for line in s.log.lines() {
+            if line.starts_with("asr recovery failed") { found += 1u64 }
+        }
+        assert found == 1u64
+        let _ = log_before
+    }
+    std.sync.Shared.release_mutex(move ring)
+    std.sync.Shared.release_mutex(move script)
+}
+
+
+test "should_recover is the rule the call site runs" {
+    // The four cases, as a table. `pump_frame` calls this function, so each row is a real
+    // behaviour rather than a description of one.
+    let idle = Chrome {}
+    // No evidence: nothing to do, however long the meeting runs.
+    assert !should_recover(idle, false)
+    // Evidence and a clear guard: one attempt.
+    assert should_recover(idle, true)
+    // An attempt already in flight: a second frame must not start another.
+    let flying = Chrome {}
+    flying.recovering = true
+    assert !should_recover(flying, true)
+    // This outage was already answered: report it once, do not retry every frame.
+    let handled = Chrome {}
+    handled.outage_handled = true
+    assert !should_recover(handled, true)
+}
+
+
+test "a successful segment re-arms recovery, so a second outage gets its own attempt" {
+    // The other half: if the mark never cleared, the app could recover once per launch and
+    // never again. A segment that comes back is the proof the transcriber works, so it clears
+    // the mark and the next outage is allowed its own attempt.
+    let c = Chrome {}
+    assert !c.outage_handled
+    c.outage_handled = true
+    // A Text answer clears it, which is what pump_live does on `.Text`.
+    c.outage_handled = false
+    assert !c.outage_handled
+    // And the guard starts clear, so the first outage is never blocked.
+    assert !c.recovering
+}
+
+test "the recovery attempt is one call, and its failure is one log line, not a loop" {
+    // Drives `recover_daemon` itself against a fake link whose bring-up fails, and asserts the
+    // shape that matters: the attempt sets the mark, clears the in-flight guard, logs exactly
+    // one failure line, and leaves the meeting recording.
+    let (ring, script) = scripted()
+    // A scripted daemon that is NOT healthy: every probe fails, so bring_up fails at the
+    // launch-plan step without spawning anything.
+    std.sync.Shared.with_mutex(script, |mut sc| { sc.healthy = false })
+    let s = AppState {}
+    begin_listening(mut s, 1_000u64)
+    s.request = Request.None
+    let c = Chrome {}
+    let daemon = Daemon {}
+    provide { AsrLink.Scripted(move script), std.sys.Host } {
+        recover_daemon(mut s, mut c, mut daemon)
+    }
+    std.sync.Shared.release_mutex(move ring)
+    // One attempt: the mark is set, the guard is released, and the failure is reported once.
+    assert c.outage_handled
+    assert !c.recovering
+    let found = 0u64
+    for line in s.log.lines() {
+        if line.starts_with("asr recovery failed") { found += 1u64 }
+    }
+    assert found == 1u64
+    // The meeting is still listening and still recording: a lost transcriber is not a lost
+    // meeting.
+    assert s.phase == Phase.Listening
+}

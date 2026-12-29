@@ -1,0 +1,19 @@
+/// Cicada Blood: a macOS menu-bar app that hears what the Mac plays and shows live on-device text.
+Package {
+    name: "cicada"
+    entry: "app.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi {
+        symbols: ["cicada_*"]
+        macos: Link {
+            c_sources: ["native/mac_host.m", "native/audio.m", "native/asr.m", "native/overlay.m", "native/record.m"]
+            c_flags: ["-std=c23", "-fobjc-arc"]
+            // AudioToolbox is record.m's encoder (ExtAudioFile); AVFoundation alone does not
+            // promise the ExtAudioFile symbols at link time.
+            frameworks: ["AppKit", "Foundation", "CoreAudio", "AVFoundation", "AudioToolbox"]
+        }
+    } }
+}

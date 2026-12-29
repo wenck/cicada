@@ -1,0 +1,3662 @@
+/// Cicada Blood (知了): a macOS menu-bar panel that hears what the Mac plays and shows the
+/// live transcript. Transcription is Cicada's own local Qwen3-ASR daemon over HTTP, not the
+/// system's recognizer: the tap's audio is cut into segments and each closed segment becomes
+/// one request, so text exists only after a segment closes.
+///
+/// This file owns the two ways the app runs (the headless selftest reports and the GUI
+/// `ui.app.Runner` loop), the daemon's lifecycle, and the segment path that feeds it. Pure
+/// state lives in logic.blood and the C shims are declared in native.blood.
+namespace app
+
+/// Messages the panel, timers, and the native host send to `update_state`.
+@derive(Copy, Eq)
+pub enum Msg {
+    Toggle
+    Start
+    Stop
+    ShowPanel
+    HidePanel
+    Poll
+    Quit
+    NativeAction(u64)
+    Tick
+}
+
+/// The only window: a non-activating floating panel.
+@derive(Copy, Eq)
+pub enum WinId {
+    Panel
+}
+
+/// The app's single panel size in logical points, and its floor.
+priv const PANEL_W: f32 = 420.0
+priv const PANEL_H: f32 = 360.0
+priv const PANEL_MIN_W: f32 = 380.0
+priv const PANEL_MIN_H: f32 = 300.0
+
+/// Brand accent for the listening state and the meter.
+priv const ACCENT_RGB: u32 = 0xE8552Bu32
+/// Errors read red, quieter than the accent.
+priv const ERROR_RGB: u32 = 0xFF6B6Bu32
+
+/// The GUI's diagnostic log. The process verifier reads this path, and one GUI run is
+/// its only writer, so a selftest can never truncate it.
+pub const GUI_LOG_PATH: str = "/tmp/cicada-blood.log"
+/// The selftest's own log. `--selftest` truncates this file at start, which is safe
+/// because no GUI run writes it.
+pub const SELFTEST_LOG_PATH: str = "/tmp/cicada-blood-selftest.log"
+
+/// `--selftest-bar`: let a selftest put the subtitle bar on screen. Off by default, because
+/// a selftest is a verification run and a 1400x96 always-on-top window over the user's
+/// display for its whole duration is not something a check may do unasked.
+priv const SELFTEST_BAR_FLAG: str = "--selftest-bar"
+/// `--print-pref`: print the stored 字幕条 preference and exit, creating nothing. A
+/// read-only entry, so a second process can prove the file is real without a window.
+priv const PRINT_PREF_FLAG: str = "--print-pref"
+
+/// Status codes `MacHost.set_status` paints: idle, listening, error.
+priv const STATUS_IDLE: u64 = 0
+priv const STATUS_LISTENING: u64 = 1
+priv const STATUS_ERROR: u64 = 2
+
+/// Audio ring drain size, in frames. Sized from the rate times the fastest turn the shell
+/// timer can run: 48000 Hz x 100 ms = 4800 frames per turn. At 8192 one drain call always
+/// has room for a whole turn, so the loop below normally runs once; a slipped turn or a
+/// faster rate spills into a second iteration instead of overflowing the ring. Do not
+/// shrink it back to a "round" 4096: that is 704 frames short of one turn at 48 kHz, and the
+/// deficit is audio dropped silently in the native ring.
+priv const DRAIN_CAP: u64 = 8192u64
+
+/// Text buffers for the native UTF-8 copies. The segment text is a whole sentence or two,
+/// so this is generous rather than tight.
+priv const SEGMENT_TEXT_CAP: u64 = 16384u64
+priv const LOCALE_CAP: u64 = 64u64
+
+/// The flag that starts a headless run, and its `=`-form prefix.
+priv const SELFTEST_FLAG: str = "--selftest"
+priv const SELFTEST_PREFIX: str = "--selftest="
+
+/// `--selftest-file=<wav>`: transcribe a WAV through the production segment path with no tap,
+/// no speakers and no window. The acceptance evidence for the whole ASR path, so it is its
+/// own flag rather than a mode of `--selftest`: the tap version needs a machine that is
+/// playing something, and this one needs only a file.
+priv const SELFTEST_FILE_PREFIX: str = "--selftest-file="
+
+/// Selftest length bounds, in seconds.
+priv const SELFTEST_MIN: u64 = 1
+priv const SELFTEST_MAX: u64 = 120
+priv const SELFTEST_DEFAULT: u64 = 8
+/// One selftest step: the native pump and the audio drain cadence.
+priv const STEP_SECONDS: f64 = 0.05
+
+/// Panel text for the empty transcript.
+priv const EMPTY_HINT: str = "开始听之后，这里会显示系统声音的实时文字"
+/// The in-flight indicator: a segment has been sent and its text has not come back yet.
+priv const WORKING_HINT: str = "正在识别…"
+
+/// Menu action codes beyond the Action enum (see CICADA_ACTION_* in native/mac_host.m).
+/// They change UI state rather than the listening phase, so they are handled here.
+priv const ACTION_TOGGLE_SUBTITLE: u64 = 5
+priv const ACTION_TOGGLE_CAPTURE: u64 = 6
+priv const ACTION_EXPORT: u64 = 7
+/// Show the current meeting's folder in Finder. Needs the file system, so like export it is
+/// performed by the loop's action drain rather than by update_state.
+priv const ACTION_OPEN_RECORD_FOLDER: u64 = 8
+
+/// The subtitle bar keeps only the newest words: two lines, at most this many bytes.
+priv const BAR_MAX_LINES: u64 = 2
+priv const BAR_TEXT_CAP: u64 = 240
+
+/// The daemon's default port, and the variable that overrides it.
+pub const ASR_PORT_ENV: str = "CICADA_ASR_PORT"
+pub const ASR_PORT_DEFAULT: i32 = 8000
+/// How long a freshly launched daemon gets to answer /health. The first start compiles the
+/// model's adapter, which is tens of seconds on a cold machine, so this is not a short wait.
+pub const ASR_START_BUDGET_MS: u64 = 60_000
+/// Readiness is re-probed this often while a launch is in flight. A local process answers in
+/// microseconds once uvicorn is up, so this is about not spinning, not about latency.
+priv const ASR_PROBE_INTERVAL_MS: u64 = 250
+/// The daemon the bundle ships, relative to `Contents/Resources`.
+priv const ASR_SERVICE_DIR: str = "asr_service"
+priv const ASR_SERVICE_FILE: str = "local_asr_service.py"
+
+// ---------------------------------------------------------------------------
+// Native services this file drives directly
+// ---------------------------------------------------------------------------
+
+/// The subtitle bar's native window (native/overlay.m). Declared here because native.blood
+/// belongs to the logic shard and this file is the bar's only caller; the symbols are the
+/// ones native/overlay.m exports.
+pub extern service Overlay {
+    /// Show the bar with `text`, creating its window on the first call. The window is born
+    /// private, so no frame of it can reach a screen share.
+    fn show(text: [u8]) -> u64 = "cicada_overlay_show"
+    /// Replace the bar's text. Does nothing when the bar is not on screen.
+    fn update(text: [u8]) -> u64 = "cicada_overlay_update"
+    /// Order the bar out. The window is kept, so the next show is cheap.
+    fn hide() = "cicada_overlay_hide"
+    /// 1 when the bar is on screen, 0 when it is not or no window exists yet.
+    fn visible() -> u64 = "cicada_overlay_visible"
+    /// 1 excludes the bar from screen capture (the private default), 0 lets a share see it.
+    fn set_private(private_on: u64) = "cicada_overlay_set_private"
+    /// Order the bar out and keep its window for reuse: the next show reuses it, so a
+    /// hide/show cycle never allocates a second bar. It must never close the window —
+    /// with releasedWhenClosed = NO a closed window stays in NSApp.windows and leaks, and
+    /// setting that flag YES over-releases under ARC (see native/overlay.m's teardown).
+    /// Safe before the first show and safe twice.
+    fn teardown() = "cicada_overlay_teardown"
+    /// Write the bar's frame as four i32 (x, y, width, height) and return the count
+    /// written (4), or 0 when no window exists yet.
+    fn frame(mut out: [i32]) -> u64 = "cicada_overlay_frame"
+    /// The bar's current font size in points, 18..48, so a selftest can print what a resize did.
+    fn font() -> f64 = "cicada_overlay_font"
+}
+
+/// The two menu checkmarks (native/mac_host.m). A click only enqueues an action, so the
+/// menu has to be told what actually happened or it would show a state the app is not in.
+pub extern service MenuHost {
+    /// Paint 字幕条 as on (1) or off (0).
+    fn set_subtitle_shown(on: u64) -> u64 = "cicada_host_set_subtitle_shown"
+    /// Paint 共享屏幕时让对方看到 as on (1) or off (0).
+    fn set_capture_shown(on: u64) -> u64 = "cicada_host_set_capture_shown"
+    /// Open `path` in Finder. 1 once the URL was handed to NSWorkspace, 0 when there is no
+    /// AppKit application or the path is empty. Whether the folder exists is Blood's check:
+    /// a missing folder must be reported, never silently replaced by its nearest parent.
+    fn open_folder(path: [u8]) -> u64 = "cicada_host_open_folder"
+}
+
+// ---------------------------------------------------------------------------
+// Panel drawing
+// ---------------------------------------------------------------------------
+
+/// Draw the whole panel: header, the one action button, the level meter, the live
+/// transcript, and the error or in-flight status line.
+///
+/// `working` is passed in rather than read here: the draw callback cannot hold a service,
+/// so the frame loop hands it `Asr.pending() > 0` for the panel to paint 正在识别….
+pub fn draw_panel(s: AppState, working: bool, mut v: ui.View<Msg>) {
+    let theme = ui.Theme.dark()
+    let accent = ui.Color.from_rgb(ACCENT_RGB, 1.0)
+    let danger = ui.Color.from_rgb(ERROR_RGB, 1.0)
+    let root_st = v.style(ui.Style {
+        bg: .Some(theme.bg)
+        pad: ui.Insets.all(18.0)
+        clip_children: true
+    })
+    v.col("panel", ui.Box { h: .Fill, gap: 12.0, style: root_st }) { mut v =>
+        draw_header(s, theme, accent, mut v)
+        draw_controls(s, theme, mut v)
+        draw_meter(s, theme, accent, mut v)
+        draw_transcript(s, working, theme, mut v)
+        draw_status(s, working, theme, danger, mut v)
+    }
+}
+
+priv fn draw_header(s: AppState, theme: ui.Theme, accent: ui.Color, mut v: ui.View<Msg>) {
+    let title_st = v.style(ui.Style {
+        font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD)
+        color: .Some(theme.text)
+    })
+    let listening = s.listening || s.phase == Phase.Listening
+    let phase_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(if listening { accent } else { theme.muted })
+    })
+    v.row("header", ui.Box.row(8.0).with_justify(ui.Justify.SpaceBetween), |mut v| {
+        v.text("title", APP_NAME, title_st)
+        v.text("phase", Phase.label(s.phase), phase_st)
+    })
+}
+
+priv fn draw_controls(s: AppState, theme: ui.Theme, mut v: ui.View<Msg>) {
+    // Either signal means listening: the phase is the logical state, s.listening the
+    // transport flag the action layer keeps in step with it.
+    let listening = s.listening || s.phase == Phase.Listening
+    let label = if listening { "停止" } else { "开始听" }
+    let msg = if listening { Msg.Stop } else { Msg.Start }
+    let button_st = v.style(ui.Style {
+        bg: .Some(theme.surface)
+        hover_bg: .Some(ui.Color.over_srgb(theme.surface, theme.text, 0.08))
+        pressed_bg: .Some(ui.Color.over_srgb(theme.surface, theme.text, 0.16))
+        border_w: 1.0
+        border: .Some(theme.border)
+        radius: 7.0
+        pad: ui.Insets.xy(14.0, 7.0)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(theme.text)
+    })
+    v.row("controls", ui.Box.row(8.0), |mut v| {
+        v.button_styled("listen", label, button_st, move msg)
+        v.text("locale", s.locale, ui.StyleId.none())
+    })
+}
+
+priv fn draw_meter(s: AppState, theme: ui.Theme, accent: ui.Color, mut v: ui.View<Msg>) {
+    // One track with a clipped fill whose width follows s.level, so a quiet room
+    // reads as an almost-empty bar and speech fills it.
+    let level = s.level.to_f32()
+    let clamped = ui.clamp01(if std.f32.is_finite(level) { level } else { 0.0 })
+    let track_st = v.style(ui.Style {
+        bg: .Some(theme.surface)
+        radius: 4.0
+        clip_children: true
+    })
+    let fill_st = v.style(ui.Style {
+        bg: .Some(accent)
+        radius: 4.0
+        opacity: if clamped > 0.0 { 1.0 } else { 0.0 }
+    })
+    let rest = 1.0 - clamped
+    let cols: [ui.GridTrack; 2] = if clamped <= 0.0 {
+        [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }]
+    } else if rest <= 0.0 {
+        [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }]
+    } else {
+        [.Fr { n: clamped }, .Fr { n: rest }]
+    }
+    v.grid("meter", ui.Box { h: .Fixed { pt: 10.0 }, style: track_st }, cols, |mut v| {
+        v.col("fill", ui.Box { h: .Fixed { pt: 10.0 }, style: fill_st }, |mut _v| {})
+        v.spacer("rest", .Fill, .Fixed { pt: 10.0 })
+    })
+    // s.rate is what the panel shows; apply_tick keeps it current from the tap.
+    let stats = "RMS ${format_level(s.rms)} · ${format_rate(s.rate)} Hz · ${s.blocks} 块 · ${s.samples} 采样"
+    let stats_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
+        color: .Some(theme.muted)
+    })
+    // The recording badge reads as status beside the meter: same row, so it adds no height
+    // and cannot push the transcript out of the panel's fixed size. The text is
+    // logic.blood's formatter, so the panel and a test can never disagree about it.
+    let badge = record_badge(s.record_active, s.record_secs, s.record_lines)
+    let badge_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO)
+        color: .Some(if s.record_active { accent } else { theme.muted })
+    })
+    v.row("meter_stats", ui.Box.row(8.0).with_justify(ui.Justify.SpaceBetween), |mut v| {
+        v.text("stats", stats, stats_st)
+        v.text("record_badge", badge, badge_st)
+    })
+}
+
+priv fn draw_transcript(s: AppState, working: bool, theme: ui.Theme, mut v: ui.View<Msg>) {
+    let text = s.transcript.display()
+    let empty = text.is_empty()
+    // Committed lines only: a segment's text arrives whole or not at all. While one is in
+    // flight the pane says so, so an empty pane during speech is never mistaken for a
+    // broken recognizer.
+    let shown = if !empty {
+        text
+    } else if working {
+        WORKING_HINT
+    } else {
+        EMPTY_HINT
+    }
+    let text_st = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(if empty { theme.subtle } else { theme.text })
+    })
+    let pane_st = v.style(ui.Style {
+        bg: .Some(theme.surface)
+        radius: 8.0
+        border_w: 1.0
+        border: .Some(theme.border)
+        pad: ui.Insets.all(12.0)
+    })
+    v.scroll("transcript_scroll", ui.Box { h: .Fill, style: pane_st }) { mut v =>
+        v.col("transcript", ui.Box.col(6.0), |mut v| {
+            v.text("body", shown, text_st)
+        })
+    }
+}
+
+priv fn draw_status(s: AppState, working: bool, theme: ui.Theme, danger: ui.Color, mut v: ui.View<Msg>) {
+    if s.phase == Phase.Error {
+        let error_st = v.style(ui.Style {
+            font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+            color: .Some(danger)
+        })
+        v.text("error", s.error, error_st)
+        return
+    }
+    let hint_st = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_REGULAR)
+        color: .Some(theme.subtle)
+    })
+    // The indicator sits here as well as in an empty pane: once lines exist the pane shows
+    // them, and the user still needs to know another segment is being transcribed.
+    let hint = if working {
+        "本地识别 ${WORKING_HINT}"
+    } else {
+        "本地识别 · 每段说完后整段转写"
+    }
+    v.text("hint", hint, hint_st)
+}
+
+// ---------------------------------------------------------------------------
+// Shell declaration and message handling
+// ---------------------------------------------------------------------------
+
+/// Declare the one floating panel, its lifecycle hooks, and the poll timer. The
+/// timer runs at 100 ms while listening (the meter follows speech) and 250 ms when
+/// idle; the wake FD makes menu clicks land immediately.
+pub fn describe_shell(s: AppState, mut sh: ui.app.Shell<WinId, Msg>) needs { MacHost } {
+    let spec = ui.app.WindowSpec {
+        kind: ui.app.WindowKind.FloatingPanel {
+            size: ui.app.Size.new(PANEL_W, PANEL_H)
+            origin: .None
+            min: .Some(ui.app.Size.new(PANEL_MIN_W, PANEL_MIN_H))
+            focus: ui.PanelFocus.NonActivating
+            ignores_mouse: false
+            close: ui.app.ClosePolicy.Hide
+            visible: s.panel_visible
+        }
+        theme: ui.tokens.Theme.Dark
+        motion: ui.MotionPref.Full
+        // Private from creation, not switched later: a fresh AppState has capture_visible
+        // false, so the very first describe_shell is already NSWindowSharingNone and a share
+        // never sees even the first transcript line.
+        screen_share_private: screen_share_private(s)
+        capacity: 256u64
+    }
+    sh.window_with(WinId.Panel, APP_NAME, spec)
+    sh.on_close(Msg.HidePanel)
+    sh.on_quit(Msg.Quit)
+    let period = if s.phase == Phase.Listening { 100 } else { 250 }
+    sh.every("tick", std.time.millis(period), Msg.Tick)
+    let fd = MacHost.wake_fd()
+    if fd >= 0i32 { sh.fd(fd, Msg.Poll) }
+}
+
+/// Apply one message to `s`. Poll and Tick change nothing here: the run loop
+/// pumps native state after every turn, so re-arming a Start request from a tick
+/// would restart the tap and clear the transcript several times a second.
+///
+/// `now_ms` is the frame's clock, passed in so the Start path can open the segment clock:
+/// a Start that left it at 0 would make the first frame's segment age read 0 and the 20 s
+/// cap unreachable for the whole meeting.
+pub fn update_state(mut s: AppState, move msg: Msg, now_ms: u64) {
+    match msg {
+        Msg.Toggle => {
+            if s.phase == Phase.Listening { s.request = Request.Stop } else { begin_listening(mut s, now_ms) }
+        }
+        Msg.Start => { let _ = apply_action(mut s, Action.Start, now_ms) }
+        Msg.Stop => { let _ = apply_action(mut s, Action.Stop, now_ms) }
+        Msg.ShowPanel => { s.panel_visible = true }
+        Msg.HidePanel => { s.panel_visible = false }
+        Msg.Quit => { s.quit = true }
+        Msg.NativeAction(code) => {
+            // OpenPanel shows the panel through the same message the shell uses, so
+            // visibility has one owner; the rest go through apply_action.
+            if Action.from_code(code) == Action.OpenPanel {
+                update_state(mut s, Msg.ShowPanel, now_ms)
+            } else if code == ACTION_TOGGLE_SUBTITLE {
+                // The bar's own visibility is applied by the next frame's sync_bar, which is
+                // the only place that touches the native window; this only flips the intent.
+                toggle_subtitle(mut s)
+            } else if code == ACTION_TOGGLE_CAPTURE {
+                toggle_capture(mut s)
+            } else if code == ACTION_EXPORT {
+                // Export needs the file system, which update_state cannot hold; the loop
+                // performs it when it drains the action (see drain_actions).
+            } else {
+                let _ = apply_action(mut s, Action.from_code(code), now_ms)
+            }
+        }
+        Msg.Poll => {}
+        Msg.Tick => {}
+    }
+}
+
+/// The Runner's update callback: state, then quit through `cmds` when asked.
+pub fn on_message(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    update_state(mut s, move msg, now_ms())
+    if s.quit { cmds.quit() }
+}
+
+/// The Runner's draw callback: one window, one panel. The in-flight count is read here
+/// because the draw callback cannot hold a service; `asr_pending` is a plain read of a
+/// shared atomic in native/asr.m, so it costs no request and cannot block.
+pub fn draw_window(id: WinId, s: AppState, mut v: ui.View<Msg>) needs { Asr } {
+    if id == WinId.Panel { draw_panel(s, asr_pending() > 0u64, mut v) }
+}
+
+// ---------------------------------------------------------------------------
+// Meeting record: when to open, what to write, when to save
+// ---------------------------------------------------------------------------
+
+/// The record's root: `Application Support/LiveSubs/Sessions`, the same folder the Mac app
+/// writes, so a meeting recorded here opens in it. `--record-dir=` and CICADA_RECORD_DIR
+/// override it, which is how a verifier keeps a run's meeting in a temp folder.
+pub const RECORD_DIR_DEFAULT: str = "Library/Application Support/LiveSubs/Sessions"
+pub const RECORD_DIR_FLAG: str = "--record-dir="
+pub const RECORD_DIR_ENV: str = "CICADA_RECORD_DIR"
+
+/// At most one `session.json` write per meeting every 1.5 s, matching SessionStore.scheduleSave.
+pub const RECORD_SAVE_INTERVAL_MS: u64 = 1_500
+
+/// The app's UI preferences file, under the record root beside the sessions folder: one
+/// small JSON file a person can find and delete. Deliberately not `session.json`, which is
+/// per-meeting, because a preference must outlive a meeting.
+pub const PREFERENCES_JSON: str = "preferences.json"
+
+/// What the app remembers between launches. One field today, and it holds only UI state:
+/// nothing here can change what the recognizer or the recorder does.
+@derive(Copy, std.Json)
+pub struct Preferences {
+    /// 字幕条 shown. An `Option` so a file that omits the key is distinguishable from a
+    /// stored `false`: a missing key is treated as the default (hidden), never as shown.
+    @std.Json(rename: "subtitleVisible", omit_empty: true)
+    pub subtitle_visible: Option<bool> = .None
+}
+
+/// Where the preferences live: `<root>/preferences.json`, beside the meeting folders.
+pub fn preferences_path(root: str) -> str {
+    std.path.join(root, PREFERENCES_JSON)
+}
+
+/// The stored 字幕条 preference, or false when there is no file, the file cannot be read, or
+/// its JSON is malformed. Every failure answers "hidden": a bar over the user's screen is
+/// the one outcome this must never produce by accident, so there is no path here that
+/// defaults to shown. `why` is the line to log, empty when the read was clean.
+pub fn load_subtitle_visible(root: str) -> (bool, str) needs { std.sys.Fs } {
+    let path = preferences_path(root)
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return (false, "")
+        // A file that is not valid UTF-8 cannot be JSON either: hidden, and said so.
+        std.Malformed { .. } => return (false, "preferences unreadable path=${path}: not UTF-8; 字幕条 starts hidden")
+    }
+    if text.trim().is_empty() { return (false, "") }
+    let prefs = std.json.decode<Preferences>(text) catch {
+        std.json.Bad { .. } => return (false, "preferences unreadable path=${path}: malformed JSON; 字幕条 starts hidden")
+    }
+    match prefs.subtitle_visible {
+        .Some(on) => (on, "")
+        .None => (false, "")
+    }
+}
+
+/// Write the 字幕条 preference, answering the failure line instead of swallowing it. A
+/// preference that silently fails to save is the same class of lie as a counter nobody can
+/// check, so the caller logs the answer and keeps its in-memory value.
+pub fn save_subtitle_visible(root: str, visible: bool) -> str needs { std.sys.Fs } {
+    let path = preferences_path(root)
+    let prefs = Preferences { subtitle_visible: .Some(visible) }
+    let text = std.json.encode_pretty(prefs)
+    std.sys.Fs.make_dir_all(root) catch {
+        std.sys.IoError { .. } => return "preferences save failed path=${path}: directory refused"
+    }
+    std.sys.write_text(path, text) catch {
+        std.sys.IoError { .. } => return "preferences save failed path=${path}: write refused"
+    }
+    ""
+}
+
+/// What the record needs from the frame loop. `session` is the meeting being recorded, nil
+/// when none is open; the other fields are the throttled save's own clock.
+pub struct Recording {
+    pub session: Option<Session> = .None
+    /// Monotonic ms when the meeting opened: `TranscriptLine.t` counts from here.
+    pub started_ms: u64 = 0
+    /// Monotonic ms of the last `session.json` write; 0 until the first save.
+    pub saved_ms: u64 = 0
+    /// A line landed that is not on disk yet.
+    pub dirty: bool = false
+    /// The root every meeting lives under, and this meeting's own folder inside it. The
+    /// record.blood builders take (root, id) and join the id themselves, so both are kept:
+    /// handing them the folder writes `.../<id>/<id>/session.json`.
+    pub root: str = ""
+    pub dir: str = ""
+    /// The tap's rate when the meeting opened, which is what the ADTS file declares and so
+    /// what turns the encoder's frame count into seconds.
+    pub rate: f64 = 0.0
+    /// The recognizer's language when the meeting opened. Kept here so a line is never
+    /// written with an empty `srcLang`, even on the first one before the loop has polled.
+    pub locale: str = ""
+}
+
+/// Whether a save is due at `now_ms`: a line is waiting and 1.5 s have passed since the last
+/// write. A save already due writes the whole current record, so a waiting one is never pushed
+/// back and no older snapshot can overwrite a newer one. Pure, so the throttle is pinned by a
+/// test rather than only by the loop.
+pub fn save_due(r: Recording, now_ms: u64) -> bool {
+    if !r.dirty { return false }
+    // A first save (saved_ms 0) is due as soon as a line lands.
+    if r.saved_ms == 0u64 { return true }
+    now_ms >= r.saved_ms + RECORD_SAVE_INTERVAL_MS
+}
+
+/// The record root from a `--record-dir=` argument, CICADA_RECORD_DIR, and $HOME, in that
+/// order. An empty override is ignored, so a flag with nothing after it cannot send the record
+/// to the working directory. Pure: the caller reads the argument and the environment.
+pub fn record_root(flag: Option<str>, env: Option<str>, home: Option<str>) -> str {
+    let from_flag = match flag {
+        .Some(v) => v.trim().clone()
+        .None => ""
+    }
+    if !from_flag.is_empty() { return from_flag }
+    let from_env = match env {
+        .Some(v) => v.trim().clone()
+        .None => ""
+    }
+    if !from_env.is_empty() { return from_env }
+    let home_text = match home {
+        .Some(h) => h.trim().clone()
+        .None => ""
+    }
+    if home_text.is_empty() { return "/tmp/cicada-record" }
+    std.path.join(home_text, RECORD_DIR_DEFAULT)
+}
+
+/// The audio sample rate a meeting records at: the tap's, which is what record.m's ADTS file
+/// declares. A dead or nonsensical reading falls back to 48 kHz rather than opening a file
+/// that claims a rate the audio is not at.
+pub fn record_rate(tap_rate: f64) -> f64 {
+    if std.f64.is_nan(tap_rate) || tap_rate < 8000.0 || tap_rate > 192000.0 { 48000.0 } else { tap_rate }
+}
+
+/// The steps that finish a meeting, in the order they must happen: stop the encoder, then
+/// rewrap. Stop before rewrap is the whole point: record.m refuses to rewrap a file the encoder
+/// still holds, and a rewrap of a half-flushed stream cuts the last words. A list, not a
+/// sequence of calls, so a test can pin the order instead of reading the loop.
+pub fn finish_plan() -> [FinishOp; 2] { [.Stop, .Rewrap] }
+
+@derive(Copy, Eq, Show)
+pub enum FinishOp { Stop, Rewrap }
+
+/// Where the audio is after `rewrap` answered `rc`, from the root and id: `system.m4a` on
+/// success, the `system.aac` a failed rewrap left in place. Both come from record.blood's own
+/// builder for the finished file, so the on-disk layout has exactly one definition in the
+/// project; `.aac` sits beside it because record.blood names only the finished `.m4a`.
+pub fn finish_audio(root: str, id: str, rc: i32) -> str {
+    let m4a = Record.system_audio(root, id)
+    if rc == 0 { return m4a }
+    let folder = std.path.parent(m4a) catch {
+        std.NotFound { .. } => root
+    }
+    std.path.join(folder, "system.aac")
+}
+
+/// One line for the GUI log and the selftest, on every save:
+/// `record dir=<path> lines=<n> audio=<bytes> seconds=<n>`. `seconds` is the meeting's length
+/// as the encoder has it, so the line answers how long the recording really is instead of
+/// leaving that to be inferred from the byte count.
+pub fn record_save_line(dir: str, lines: u64, audio: u64, seconds: u64) -> str {
+    "record dir=${dir} lines=${lines} audio=${audio} seconds=${seconds}"
+}
+
+/// The end line: `record finish=<ok|fail> path=<path> audio=<bytes> seconds=<n>`. `path` is the
+/// recording that really exists, so a failed rewrap names the `.aac` that survived instead of a
+/// `.m4a` that does not; `seconds` is the frames the encoder accepted at the tap's rate, which
+/// is the meeting's length as the audio has it rather than as the wall clock does.
+pub fn record_finish_line(ok: bool, path: str, audio: u64, frames: u64, rate: f64) -> str {
+    "record finish=${if ok { "ok" } else { "fail" }} path=${path} audio=${audio} seconds=${format_seconds(frames, rate)}"
+}
+
+/// `frames` at `rate` as whole seconds, for a line a person reads. A dead rate answers 0
+/// rather than dividing by zero.
+pub fn format_seconds(frames: u64, rate: f64) -> str {
+    if !(rate > 0.0) || std.f64.is_nan(rate) { return "0" }
+    let out = ""
+    std.text.push_u64(mut out, (frames.to_f64() / rate).to_u64())
+    out
+}
+
+/// The same length as a number, for a line that carries it as a field. One rule with
+/// `format_seconds`, so the text form and the numeric form cannot disagree.
+pub fn record_seconds(frames: u64, rate: f64) -> u64 {
+    if !(rate > 0.0) || std.f64.is_nan(rate) { return 0u64 }
+    (frames.to_f64() / rate).to_u64()
+}
+
+/// The selftest's one record line: the folder, the lines written, the audio's byte count and
+/// what each file read back as (`ok`/`fail`). The two verdicts are passed as words rather than
+/// booleans so a call site cannot transpose them.
+pub fn record_selftest_line(dir: str, lines: u64, bytes: u64, json: str, audio: str) -> str {
+    "record dir=${dir} lines=${lines} bytes=${bytes} json=${json} audio=${audio}"
+}
+
+/// A new meeting's id: a v4 UUID, the shape the Mac app uses for a folder name. A host with no
+/// randomness still gets a usable folder from the wall clock, so a meeting is never lost to a
+/// broken entropy source.
+priv fn new_record_id(now_ns: i64) -> str needs { std.sys.Random } {
+    let id = std.Uuid.v4() catch {
+        std.os.Errno { .. } => std.Uuid.nil()
+    }
+    let text = std.Uuid.text(id)
+    if text == "00000000-0000-0000-0000-000000000000" {
+        // No randomness: the instant is unique enough for one meeting, and still a legal name.
+        let stamp = std.time.utc(std.time.Timestamp { ns: now_ns })
+        return "meeting-${std.time.format_civil(stamp, "%Y%m%d-%H%M%S")}"
+    }
+    text
+}
+
+/// The wall clock as whole seconds, so `startedAt` and `endedAt` are the same shape Swift's
+/// `.iso8601` writes: `2026-12-29T02:10:00Z`, no fraction.
+priv fn iso_now() -> str needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    let whole = (wall / 1_000_000_000i64) * 1_000_000_000i64
+    std.time.format_rfc3339(std.time.Timestamp { ns: whole })
+}
+
+/// Seconds east of UTC right now, for the Chinese title's local clock. A host that cannot
+/// report a zone gets UTC rather than failing the meeting over its name.
+priv fn zone_offset_now() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.zone_offset(std.sys.Clock.wall()) catch {
+        std.sys.IoError { .. } => 0i64
+    }
+}
+
+/// Open a meeting: a fresh id, the default title, its folder, and the native recorder at the
+/// tap's rate. Answers nil when the recorder refuses, so the transcript still runs and the
+/// panel can say the audio is not being kept. The first `session.json` is written by the caller
+/// through the same save path as every later one.
+priv fn open_recording(root: str, locale: str, rate: f64) -> Option<Recording> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Recorder } {
+    let now_ns = std.sys.Clock.wall().ns
+    let started = iso_now()
+    let id = new_record_id(now_ns)
+    let title = default_title(started, zone_offset_now())
+    // The meeting's own folder: `<root>/<id>` (record.blood's record_folder is private).
+    let dir = std.path.join(root, id)
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let dir_bytes = native_bytes(dir)
+    let rc = Recorder.start(dir_bytes.view_of(), record_rate(rate))
+    if rc != 0 { return .None }
+    let r = Recording {}
+    r.root = root.clone()
+    r.session = .Some(new_session(id, title, started))
+    r.started_ms = now_ms()
+    r.dir = dir
+    r.rate = record_rate(rate)
+    r.locale = locale.clone()
+    r.dirty = true
+    .Some(r)
+}
+
+/// Write `session.json` for the open meeting, then report it. `saved_ms` and `dirty` only move
+/// when the file was really written: a failed write leaves the line pending, so the next frame
+/// tries again instead of losing it.
+priv fn save_recording(mut r: Recording, mut s: AppState, now: u64) needs { std.sys.Fs, Recorder } {
+    let session = match move r.session {
+        .Some(v) => v
+        .None => {
+            r.session = .None
+            return
+        }
+    }
+    let path = Record.session_json(r.root, session.id)
+    // `hasAudio` answers "is there audio beside this file right now", so it is set from the
+    // file that exists at this save, not only at close: the growing `system.aac` while a
+    // meeting records, the `system.m4a` after a rewrap. A meeting killed mid-run then still
+    // points at the audio it really wrote instead of looking empty. `audio_readable` is the
+    // size>0 test, reused rather than restated; a meeting that never got bytes stays false.
+    if !session.has_audio && record_audio_on_disk(r.root, session.id) {
+        session.has_audio = true
+    }
+    let text = to_json(session)
+    let written = try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            append_log(mut s, "record save failed dir=${r.dir} path=${path}")
+            r.session = .Some(session)
+            return
+        }
+    }
+    if !written {
+        r.session = .Some(session)
+        return
+    }
+    r.saved_ms = now
+    r.dirty = false
+    // The seconds field is the meeting's length at this save, from the encoder's own frame
+    // count at the rate the file declares, so the line cannot outstate the audio.
+    let secs = record_seconds(Recorder.frames(), r.rate)
+    append_log(mut s, record_save_line(r.dir, session.lines.len(), Recorder.bytes(), secs))
+    // Put the meeting back: a `mut` parameter must hold a value at every exit.
+    r.session = .Some(session)
+}
+
+/// One finished segment into the open meeting. A segment's text arrives once, whole, after
+/// the segment closed, so there is no partial to refuse: an empty text is the daemon's
+/// honest answer for a silent clip, and it is not a line.
+///
+/// `now_ms` and `id` are passed in rather than read here: the line's instant and name are the
+/// caller's clock and randomness, which keeps this decision pure and lets a test assert `t`
+/// exactly instead of only that it is not negative.
+pub fn record_final(mut r: Recording, text: str, locale: str, now_ms: u64, id: str) {
+    // Nothing said is not a line. The commit step already answers "" for an empty segment;
+    // refusing it here too keeps an empty sentence out of the record even if a future caller
+    // forgets to check.
+    if text.trim().is_empty() { return }
+    match move r.session {
+        .Some(session) => {
+            let t = if now_ms > r.started_ms { (now_ms - r.started_ms).to_f64() / 1000.0 } else { 0.0 }
+            let line = TranscriptLine {
+                dst: .None
+                dst_lang: ""
+                fixes: []
+                id: id.clone()
+                speaker: "them"
+                src: text.clone()
+                src_lang: locale.clone()
+                t: t
+                via: .None
+                voice: .None
+            }
+            append_line(mut session, move line)
+            r.session = .Some(session)
+            r.dirty = true
+        }
+        .None => {
+            // Put the option back: a `mut` parameter must hold a value at every exit.
+            r.session = .None
+        }
+    }
+}
+
+/// Close the open meeting: `endedAt`, a final save, then stop and rewrap in `finish_plan`'s
+/// order. Reports the file that really holds the audio; a failed rewrap keeps the `.aac` and
+/// says `fail` rather than naming a `.m4a` that is not there.
+priv fn close_recording(mut r: Recording, mut s: AppState) needs { std.sys.Fs, Recorder, std.sys.Clock } {
+    let session = match move r.session {
+        .Some(v) => v
+        .None => {
+            // No meeting is open, but a start that failed after opening the encoder would
+            // still hold a file; closing it is safe and idempotent.
+            Recorder.stop()
+            r.session = .None
+            return
+        }
+    }
+    finish_session(mut session, iso_now())
+    // The rewrap names files through the root and id, so the id is kept before the meeting
+    // goes back into r.
+    let session_id = session.id.clone()
+    r.session = .Some(session)
+    r.dirty = true
+    save_recording(mut r, mut s, now_ms())
+    // The encoder's own count, read before stop flushes the last frame: it is what the
+    // recording really holds, so the line cannot overstate the meeting's length.
+    let frames = Recorder.frames()
+    let rate = r.rate
+    let rewrapped = false
+    let audio = ""
+    for op in finish_plan() {
+        match op {
+            .Stop => Recorder.stop()
+            .Rewrap => {
+                let dir_bytes = native_bytes(r.dir)
+                let rc = Recorder.finish(dir_bytes.view_of())
+                rewrapped = rc == 0
+                audio = finish_audio(r.root, session_id, rc)
+                if rc != 0 {
+                    let why = Recorder.last_error().to_str() catch {
+                        std.Malformed { .. } => "unknown"
+                    }
+                    append_log(mut s, "record rewrap failed dir=${r.dir} error=${why}")
+                }
+            }
+        }
+    }
+    // `hasAudio` says a recording sits beside session.json, so it is set from the file that
+    // really exists, not from the intent to record: a meeting whose encoder wrote nothing
+    // must not claim audio. That closing save is the record's last write, so it comes before
+    // the finish line and the log reads in the order the meeting happened.
+    let has_audio = audio_readable(audio)
+    match move r.session {
+        .Some(closed) => {
+            let closing = closed
+            closing.has_audio = has_audio
+            r.session = .Some(closing)
+            r.dirty = true
+            save_recording(mut r, mut s, now_ms())
+        }
+        .None => {
+            r.session = .None
+        }
+    }
+    append_log(mut s, record_finish_line(rewrapped, audio, Recorder.bytes(), frames, rate))
+    r.session = .None
+    r.dirty = false
+}
+
+
+// ---------------------------------------------------------------------------
+// Native helpers
+// ---------------------------------------------------------------------------
+
+/// The bytes of `value` for a C string argument.
+priv fn native_bytes(value: str) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(value.len)
+    bytes.push_str(value)
+    bytes
+}
+
+/// Decode `n` bytes of `buf` as UTF-8, answering "" instead of trapping on a
+/// boundary the native side already cut correctly.
+priv fn decode_utf8(buf: buf<u8>, n: u64) -> str {
+    let end = if n > buf.len() { buf.len() } else { n }
+    let bytes: [u8] = std.buf.slice<u8>(buf, 0u64, end)
+    std.text.from_utf8_slice(bytes) ?? ""
+}
+
+/// Read the preferred locale once, defaulting to the logic layer's value.
+priv fn read_locale() -> str needs { MacHost } {
+    let buf: buf<u8> = std.buf.filled<u8>(LOCALE_CAP, 0u8)
+    let out: [u8] = std.buf.slice_u8_mut(mut buf, 0u64, LOCALE_CAP)
+    let n = MacHost.preferred_locale(mut out)
+    let text = decode_utf8(buf, n)
+    if text.is_empty() { "zh-CN" } else { text }
+}
+
+/// Whether the audio capture passed, and the word its line prints. Silence is a defect
+/// only on a host that granted audio capture (`perm == 1`): there the tap should carry
+/// audio, so pure silence means capture is broken. A denied or not-asked host is expected
+/// to be silent, so it warns and the run's exit is decided by transcription. Missing samples
+/// or a failed tap always fail, whatever the permission. Private: only this file's run and
+/// its tests decide the audio verdict.
+priv fn audio_verdict(audio_ok: bool, samples_ok: bool, signal_ok: bool, perm: i32) -> (bool, str) {
+    let silence_is_a_defect = perm == 1
+    let pass = audio_ok && samples_ok && (signal_ok || !silence_is_a_defect)
+    let word = if signal_ok { "PASS" } else if silence_is_a_defect { "FAIL" } else { "WARN" }
+    (pass, word)
+}
+
+/// Audio permission as TCC reports it: unknown / allowed / denied / not-asked.
+priv fn permission_name(code: i32) -> str {
+    match code {
+        1 => "allowed",
+        2 => "denied",
+        3 => "not-asked",
+        _ => "unknown",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic log: /tmp/cicada-blood.log
+// ---------------------------------------------------------------------------
+
+/// Print one selftest line and append it to the selftest's log. A missing /tmp or a
+/// read-only file is reported on stderr and never stops the app.
+pub fn note(line: str) needs { std.sys.Stdio, std.sys.Fs } {
+    std.sys.Stdio.write_out(native_bytes("${line}\n").view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cicada-blood: stdout unavailable")
+    }
+    append_file(SELFTEST_LOG_PATH, "${line}\n")
+}
+
+/// Append `text` to `path`, keeping only its newest MAX_LOG bytes. Each path has one
+/// writer (GUI or selftest), so no lock is needed and no run can truncate another's
+/// file. A file that cannot be read is left alone rather than overwritten, and a
+/// failed write is reported on stderr; neither stops the app.
+pub fn append_file(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    let old = if exists {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => log_unavailable(path, "read")
+            std.Malformed { .. } => log_unavailable(path, "decode")
+        }
+    } else {
+        ""
+    }
+    let next = "${old}${text}"
+    let kept = if next.len() > MAX_LOG { trim_front(next, MAX_LOG) } else { next }
+    std.sys.write_text(path, kept) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cicada-blood: cannot write ${path}")
+    }
+}
+
+/// Report that `path` cannot be read, and answer "" so logging stays optional.
+priv fn log_unavailable(path: str, reason: str) -> str needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("cicada-blood: cannot ${reason} ${path}; this run is not logged")
+    ""
+}
+
+/// Keep the newest `max` bytes of `s`, starting on a character boundary.
+priv fn trim_front(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = std.text.floor_char_boundary(s, s.len() - max)
+    s[cut..].clone()
+}
+
+// ---------------------------------------------------------------------------
+// The ASR daemon: path, launch decision, and the wire
+// ---------------------------------------------------------------------------
+//
+// `Asr` is an `extern service`, which Blood provides from the host at run time and no
+// `layer` may replace. Everything above it that this file has to decide is therefore put
+// behind `AsrLink`, a plain service with two layers: `Live` forwards to `Asr`, and the
+// tests provide their own fake. That seam is what makes the queue, the commit step and the
+// three-way poll branch testable without a daemon.
+
+/// The daemon's own binary, resolved from the app's executable, then from the project.
+///
+/// A bundled app keeps it at `Contents/Resources/asr_service/local_asr_service.py`; the
+/// packaging step copies it there. Running unbundled (a selftest straight out of a build
+/// tree, which is how the acceptance evidence is produced) the executable is
+/// `<checkout>/build/cicada-blood`, so `<checkout>/daemon/` is where the vendored copy
+/// lives. Both candidates come from the executable's own directory, never from the working
+/// directory, because a GUI app's working directory is `/` and a relative path would never
+/// find anything.
+///
+/// `std.os.argv0_bytes` and not `std.os.args()`: this app's argument list is empty when it
+/// is launched from the bundle, so argv[0] is the only reliable statement of where it lives.
+pub fn daemon_candidates(exe: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let macos = std.path.parent(exe) catch {
+        std.NotFound { .. } => return out
+    }
+    // The bundle: <app>/Contents/MacOS/<exe> -> <app>/Contents/Resources/asr_service/...
+    // A path with no parent is not an error: it just means there is no bundle to look in,
+    // and the build-tree candidate below is the one that matters.
+    let contents = std.path.parent(macos) ?? ""
+    if !contents.is_empty() {
+        out.push(std.path.join(std.path.join(std.path.join(contents, "Resources"), ASR_SERVICE_DIR), ASR_SERVICE_FILE))
+    }
+    // The build tree: <checkout>/build/<exe> -> <checkout>/daemon/...
+    let checkout = std.path.parent(macos) ?? ""
+    if !checkout.is_empty() {
+        out.push(std.path.join(std.path.join(checkout, "daemon"), ASR_SERVICE_FILE))
+    }
+    out
+}
+
+/// The executable's own directory, or "" when the host cannot say. A failure is not fatal:
+/// an empty answer leaves only the daemon candidates' own checks to decide.
+fn exe_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    match std.os.argv0_bytes() {
+        .Some(bytes) => {
+            // A path that is not UTF-8 cannot name a directory this app can join onto, so
+            // there is no candidate to build from it and the caller sees the empty answer.
+            let raw = bytes.to_str() catch {
+                std.Malformed { .. } => "unreadable-executable-path"
+            }
+            if raw.is_empty() || raw == "unreadable-executable-path" { return "" }
+            // An unresolvable path is still usable: the candidates only need its parents.
+            std.path.resolve(raw) ?? raw
+        }
+        .None => ""
+    }
+}
+
+/// What the launcher must do, as a value, so the decision is testable without spawning
+/// anything. `Adopt` means a healthy daemon already answers on the port; `Launch` means
+/// start `path`; `NoUv` and `NoDaemon` are the two failures that must reach the panel in
+/// words rather than as a silent no-op.
+@derive(Copy, Eq, Show)
+pub enum LaunchPlan {
+    Adopt
+    Launch
+    NoUv
+    NoDaemon
+}
+
+/// What the launcher knows before it decides, as named fields so a call site cannot transpose
+/// two bare booleans.
+@derive(Copy)
+pub struct LaunchInputs {
+    /// A daemon already answers on the port.
+    pub healthy: bool = false
+    /// `uv --version` ran and succeeded.
+    pub uv: bool = false
+    /// One of `daemon_candidates` exists on disk.
+    pub daemon: bool = false
+}
+
+/// The launcher's decision. Adoption wins over everything: a daemon that already answers is
+/// never joined by a second one, and its path need not exist on this machine at all.
+pub fn launch_plan(inputs: LaunchInputs) -> LaunchPlan {
+    if inputs.healthy { return .Adopt }
+    if !inputs.uv { return .NoUv }
+    if !inputs.daemon { return .NoDaemon }
+    .Launch
+}
+
+/// The panel's words for a failed bring-up, or "" when there is nothing to say.
+pub fn launch_error(plan: LaunchPlan, port: i32, path: str) -> str {
+    match plan {
+        .Adopt => "",
+        .Launch => "",
+        .NoUv => "找不到 uv：本地识别需要一个 Python 运行器（uv）。请安装 uv（brew install uv）后重试；端口 ${port}",
+        .NoDaemon => "找不到本地识别服务 ${path}；端口 ${port}",
+    }
+}
+
+/// The path in a `--selftest-file=<wav>` argument, or `.None` when this is not that flag or
+/// carries no path. One rule for the parser and the test, so a value that is refused cannot
+/// be accepted by one and not the other.
+pub fn selftest_file_arg(arg: str) -> Option<str> {
+    if !arg.starts_with(SELFTEST_FILE_PREFIX) { return .None }
+    let tail = arg[SELFTEST_FILE_PREFIX.len()..].trim().clone()
+    if tail.is_empty() { return .None }
+    .Some(tail)
+}
+
+/// The port from CICADA_ASR_PORT, defaulting to 8000. A value that is not a port is not
+/// silently accepted: it falls back to the default and the caller's log line says which.
+pub fn asr_port(raw: Option<str>) -> i32 {
+    let text = match raw {
+        .Some(v) => v.trim().clone()
+        .None => ""
+    }
+    if text.is_empty() { return ASR_PORT_DEFAULT }
+    let n = std.num.parse_i64(text) catch {
+        std.Malformed { .. } => 0i64
+        std.Overflow { .. } => 0i64
+    }
+    if n < 1i64 || n > 65535i64 { return ASR_PORT_DEFAULT }
+    n.to_i32()
+}
+
+/// Whether `uv` can run at all. `uv --version` is the only honest test: `PATH` lookups lie
+/// on a GUI app, whose environment is not a login shell's.
+pub fn uv_available() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("uv")
+    std.sys.arg(mut cmd, "--version")
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return false
+    }
+    match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// The command that launches the daemon: `uv run <path>` with the port and our pid in the
+/// child's environment. The pid is passed as CICADA_OWNER_PID as well as claimed over HTTP
+/// because the daemon registers it before its HTTP surface is up, which closes the window
+/// where a daemon is listening but owns nobody.
+pub fn daemon_command(path: str, port: i32, pid: u64) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("uv")
+    std.sys.arg(mut cmd, "run")
+    std.sys.arg(mut cmd, path)
+    // The child inherits this process's environment plus the two names it needs. Copying is
+    // explicit rather than relying on inheritance because the daemon's `uv run` resolves its
+    // own dependencies from the script header, and it must see the same PATH and HOME.
+    let pairs = std.sys.Env.vars()
+    let env: Vec<str> = Vec.with_capacity(pairs.len() + 2u64)
+    for pair in pairs {
+        env.push("${pair.0}=${pair.1}")
+    }
+    env.push("${ASR_PORT_ENV}=${port}")
+    env.push("CICADA_OWNER_PID=${pid}")
+    cmd.env = .Some(env)
+    cmd
+}
+
+/// Which of the candidates is really there, or "" when none is.
+pub fn first_existing(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    for path in paths {
+        let here = std.sys.Fs.exists(path) catch {
+            std.sys.IoError { .. } => false
+        }
+        if here { return path.clone() }
+    }
+    ""
+}
+
+/// The daemon we brought up, when we brought it up: the handle is kept so the quit path can
+/// terminate it. An adopted daemon leaves this `.None` and is never touched beyond our own
+/// owner entry, because it may belong to another app that is still running.
+@derive(Copy)
+pub struct Launched {
+    /// True when this run started the daemon rather than adopting one. An adopted daemon is
+    /// left exactly as it was found; a launched one is released and then left to its watchdog.
+    pub ours: bool = false
+    pub port: i32 = ASR_PORT_DEFAULT
+}
+
+/// Everything the app needs to know about the daemon for one run.
+pub struct Daemon {
+    pub port: i32 = ASR_PORT_DEFAULT
+    pub launched: Launched = Launched {}
+    /// The absolute path of the daemon script this run resolved, launched or adopted.
+    pub path: str = ""
+    /// The reason the bring-up failed, in the panel's words; "" when it worked.
+    pub error: str = ""
+}
+
+// ---------------------------------------------------------------------------
+// Segment accumulation
+// ---------------------------------------------------------------------------
+
+/// One open segment's audio, and the state that decides when it closes.
+///
+/// The buffer is allocated once at the cap and reused for the life of the process: a 20 s
+/// segment at 48 kHz is 960 000 f32 (3.8 MB), and growing a `Vec` per frame would both
+/// churn the allocator on the audio path and make the buffer's bound depend on luck.
+/// `len` is how much of it belongs to the open segment, so clearing a segment is one
+/// assignment rather than a memset of the whole buffer.
+pub struct Segment {
+    pub pcm: Vec<f32> = Vec.new<f32>()
+    /// The rate the samples in `pcm` are at, recorded when the buffer was opened. Submitting
+    /// declares this rate: a 16 kHz file declared as the tap's 48 kHz would be resampled three
+    /// times too fast, and the daemon would transcribe noise. It is 0 until `segment_open_at`.
+    pub rate: f64 = 0.0
+    /// Frames `pcm` can hold: the cap for the rate this run opened at. Kept beside the
+    /// buffer because a `Vec`'s capacity is not part of its interface, and the submit path
+    /// must be able to ask "is there room" without re-deriving the rate.
+    pub cap: u64 = 0
+    /// Frames in `pcm` that belong to the open segment.
+    pub len: u64 = 0
+    /// The open segment captured at least one block above RMS_FLOOR. This is THE gate, and it
+    /// is the replacement for the old text gate: under segment ASR no text exists until a
+    /// segment closes, so a gate that waited for text could never open and nothing would ever
+    /// be transcribed. Do not "fix" it back to text.
+    pub signal: bool = false
+    /// Frames the daemon's queue refused, so the panel can say a segment was lost rather
+    /// than leaving a hole in the transcript with no explanation.
+    pub refused: u64 = 0
+    /// A submit was refused with ticket 0, which native/asr.m does only when it holds no
+    /// session. Consumed by the pump, which clears it after reading: it is an event, not a
+    /// level, so a dead daemon reports once per refused submit rather than forever.
+    pub daemon_gone: bool = false
+}
+
+/// Frames one segment can hold: SEGMENT_CAP_MS at `rate`, rounded up, with a floor so a
+/// dead rate reading cannot make the buffer zero and refuse every segment.
+pub fn segment_capacity(rate: f64) -> u64 {
+    let safe = record_rate(rate)
+    let frames = safe * (SEGMENT_CAP_MS.to_f64() / 1000.0)
+    if frames <= 0.0 { return 1024u64 }
+    frames.to_u64() + 1u64
+}
+
+/// Allocate the segment buffer once, at the cap for this rate.
+pub fn segment_open_at(mut seg: Segment, rate: f64) {
+    seg.rate = rate
+    seg.cap = segment_capacity(rate)
+    seg.pcm = Vec.with_capacity<f32>(seg.cap)
+    seg.len = 0
+}
+
+/// Frames still free in the open segment's buffer.
+pub fn segment_room(seg: Segment) -> u64 {
+    if seg.cap <= seg.len { 0u64 } else { seg.cap - seg.len }
+}
+
+/// Empty the accumulator's open segment, gate included. The segment clock stays AppState's
+/// (`begin_listening`/`note_segment`), so a boundary has exactly one owner for it.
+pub fn segment_begin(mut seg: Segment) {
+    seg.len = 0
+    seg.signal = false
+    seg.pcm.clear()
+}
+
+/// Append `count` frames from `block` to the open segment and say whether that block carried
+/// signal. The caller appends a whole block or closes the segment first: a partial append
+/// here would silently cut audio, which is the one thing this buffer must never do.
+///
+/// Answers the frames actually stored. Fewer than `count` means the buffer is full and the
+/// caller must submit before appending the rest; nothing is ever dropped by this function.
+pub fn segment_append(mut seg: Segment, block: [f32], from: u64, count: u64) -> u64 {
+    let free = segment_room(seg)
+    let take = if count < free { count } else { free }
+    let i = 0u64
+    while i < take {
+        seg.pcm.push(block[from + i])
+        i += 1u64
+    }
+    seg.len += take
+    take
+}
+
+/// The open segment's audio, as the slice `Asr.submit` takes.
+pub fn segment_view(seg: Segment) -> [f32] {
+    let all: [f32] = seg.pcm.view_of()
+    let end = if seg.len < all.len() { seg.len } else { all.len() }
+    all[0u64..end]
+}
+
+/// Take the open segment's audio out of the accumulator: the frames it held are answered and
+/// the buffer is emptied. This is the only place a segment's audio leaves, and the view the
+/// caller submits from is taken BEFORE this runs, so a submit can never see a half-cleared
+/// buffer.
+pub fn segment_take(mut seg: Segment) -> u64 {
+    let frames = seg.len
+    seg.len = 0
+    seg.signal = false
+    seg.pcm.clear()
+    frames
+}
+
+/// Whether a block's level counts as signal. One rule, asked by the live frame, the file run
+/// and the tests.
+pub fn level_is_signal(rms: f64) -> bool {
+    if std.f64.is_nan(rms) { return false }
+    rms > RMS_FLOOR
+}
+
+/// Whether the open segment has captured signal: the gate the pause and cap arms both need.
+pub fn segment_has_signal(seg: Segment) -> bool {
+    seg.signal
+}
+
+/// Note that a block carried signal, and restart the pause clock with it.
+///
+/// The clock matters as much as the flag: `silence_ms` measures time since the last audio
+/// that counted, so a segment closes only after SEGMENT_PAUSE_MS with no signal at all. A
+/// gate that flipped the flag but left the clock alone would let continuous speech close a
+/// segment on the first 700 ms boundary it passed.
+pub fn segment_note_level(mut seg: Segment, mut s: AppState, rms: f64, now: u64) {
+    if !level_is_signal(rms) { return }
+    seg.signal = true
+    s.last_text_ms = now
+}
+
+// ---------------------------------------------------------------------------
+// The wire to the daemon, behind a service so the queue is testable
+// ---------------------------------------------------------------------------
+
+/// The four daemon calls the segment path makes, as a service. `Live` forwards each one to
+/// `Asr`; a test provides a fake and drives the real submit/commit code with a scripted
+/// daemon, which is the only way to pin FIFO order and the empty-text branch without a
+/// model on the machine.
+pub service AsrLink {
+    /// Probe the daemon at `port`; 0 means healthy.
+    fn start(port: i32) -> i32
+    fn stop()
+    /// Hand over one closed segment; answers a ticket, 0 when refused.
+    fn submit(pcm: [f32], rate: f64, lang: [u8]) -> u64
+    /// 1 with the next segment's text in `out`, 0 when none, -1 on error.
+    fn poll(mut out: [u8]) -> i32
+    /// Segments submitted and not yet answered.
+    fn pending() -> u64
+    /// The last segment's round trip, in ms.
+    fn last_ms() -> u64
+    fn ok_count() -> u64
+    fn fail_count() -> u64
+    /// Why the last call failed; "" when it did not.
+    fn error() -> str
+    /// Register `pid` as an owner of the daemon at `port`; 0 when the request was made.
+    fn claim(port: i32, pid: u64) -> i32
+    /// Drop `pid`'s owner entry. The daemon exits on its own when the last one is gone.
+    fn release(port: i32, pid: u64) -> i32
+}
+
+/// The audio ring, behind a service for the same reason as `AsrLink`: `Audio` is an extern
+/// service, so the drain loop can only be driven in a test through a seam like this one.
+pub service Drain {
+    /// Copy up to `out.len()` frames into `out`; answers how many arrived.
+    fn next(mut out: [f32]) -> u64
+}
+
+/// The real ring: `Audio.drain`, which also hands the same frames to the meeting recorder.
+pub layer Drain.Ring: Drain needs { Audio } {
+    fn next(mut out: [f32]) -> u64 { Audio.drain(mut out) }
+}
+
+/// The real link: every call is `Asr`'s, with the C string decoded for Blood's callers.
+pub layer AsrLink.Live: AsrLink needs { Asr } {
+    fn start(port: i32) -> i32 { Asr.start(port) }
+    fn stop() { Asr.stop() }
+    fn submit(pcm: [f32], rate: f64, lang: [u8]) -> u64 { Asr.submit(pcm, rate, lang) }
+    fn poll(mut out: [u8]) -> i32 { Asr.poll(mut out) }
+    fn pending() -> u64 { Asr.pending() }
+    fn last_ms() -> u64 { Asr.last_ms() }
+    fn ok_count() -> u64 { Asr.ok_count() }
+    fn fail_count() -> u64 { Asr.fail_count() }
+    fn error() -> str {
+        Asr.error().to_str() catch {
+            std.Malformed { .. } => "unknown"
+        }
+    }
+    fn claim(port: i32, pid: u64) -> i32 { Asr.claim(port, pid) }
+    fn release(port: i32, pid: u64) -> i32 { Asr.release(port, pid) }
+}
+
+/// The in-flight count as a plain read, for the draw callback. `Asr` is a service and a draw
+/// callback cannot hold one, so this wraps the one call the panel needs; it never blocks and
+/// never allocates, because native/asr.m answers it from an atomic.
+pub fn asr_pending() -> u64 needs { Asr } {
+    Asr.pending()
+}
+
+/// What a poll answered, decoded: the three-way branch the pump runs, as a value so a test
+/// can pin it without a daemon.
+@derive(Copy, Eq, Show)
+pub enum Polled {
+    /// A segment finished with words: commit this line.
+    Text
+    /// A segment finished with nothing to say (a silent clip): commit NOTHING.
+    Empty
+    /// A segment failed: surface it, count it.
+    Failed
+    /// No segment has finished yet.
+    None
+}
+
+/// The branch, pure: `rc` is `Asr.poll`'s answer and `text` what it wrote. A 1 with an empty
+/// text is a COMPLETED SILENT SEGMENT, not a failure and not a line: the daemon answers
+/// `{"text": ""}` with 200 for a quiet clip before the model runs, so this case happens on
+/// every stretch of silence and must never append an empty transcript line.
+pub fn polled(rc: i32, text: str) -> Polled {
+    if rc == 1i32 {
+        if text.trim().is_empty() { return .Empty }
+        return .Text
+    }
+    if rc < 0i32 { return .Failed }
+    .None
+}
+
+/// One poll's text, as the pump receives it.
+pub struct PollResult {
+    pub kind: Polled = Polled.None
+    pub text: str = ""
+}
+
+/// Poll the daemon once and decode the answer. The buffer is sized for a long sentence: a
+/// truncated text still answers 1, and native/asr.m cuts on a character boundary, so the
+/// worst case here is a short line rather than invalid UTF-8.
+pub fn poll_once() -> PollResult needs { AsrLink } {
+    let buf: buf<u8> = std.buf.filled<u8>(SEGMENT_TEXT_CAP, 0u8)
+    let out: [u8] = std.buf.slice_u8_mut(mut buf, 0u64, SEGMENT_TEXT_CAP)
+    let rc = AsrLink.poll(mut out)
+    // The native side NUL-terminates what it wrote, so the text ends at the first NUL. Decoding
+    // the whole buffer instead would put every remaining byte, all zero, into the transcript
+    // line: the line would look blank and carry thousands of NULs into the record and export.
+    let text = decode_utf8(buf, cstr_len(buf))
+    PollResult { kind: polled(rc, text), text: text }
+}
+
+/// The length of the C string in `buf`: up to the first NUL, or the whole buffer when there is
+/// none (which a correct native side never produces, and which must not trap).
+fn cstr_len(buf: buf<u8>) -> u64 {
+    let n = std.buf.len<u8>(buf)
+    let i = 0u64
+    while i < n {
+        if std.buf.get<u8>(buf, i) == 0u8 { return i }
+        i += 1u64
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Selftest: headless proof of the audio tap, the segments and the daemon
+// ---------------------------------------------------------------------------
+
+/// `--selftest [seconds]`: capture the system tap, cut it into segments and transcribe them
+/// through the same path the GUI runs. Returns 0 only when the tap was created, samples
+/// arrived, the status item is up, and every segment the run submitted came back with text.
+pub fn run_selftest(seconds: u64, force_after: u64, record_dir: str, show_bar: bool) -> u8 needs { MacHost, Audio, Asr, AsrLink, Drain, Recorder, Overlay, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process } {
+    // The selftest owns its own log, so truncating it cannot touch a live GUI's file.
+    std.sys.write_text(SELFTEST_LOG_PATH, "") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cicada-blood: cannot truncate ${SELFTEST_LOG_PATH}; this run is not logged")
+    }
+    let locale = read_locale()
+    note("cicada-blood selftest begin seconds=${seconds} locale=${locale}")
+    note("record root=${record_dir}")
+    note("selftest log=${SELFTEST_LOG_PATH}")
+    note("selftest bar=${yes_no(show_bar)}")
+    if force_after != 0u64 {
+        note("selftest force_end_after=${force_after}s")
+    }
+
+    // The daemon comes up first: without it nothing this run measures means anything, and a
+    // bring-up failure must be reported as the cause rather than as an empty transcript.
+    let daemon = bring_up_daemon(std.sys.Process.pid().to_u64(), now_ms())
+    note(daemon_line(daemon))
+    let asr_ok = daemon.error.is_empty()
+    if !asr_ok { note("asr FAIL: ${daemon.error}") }
+
+    let status = 0u64
+
+    let perm = Audio.permission()
+    note("audio preflight permission=${permission_name(perm)} (${perm})")
+
+    let rc = Audio.start()
+    let stage = Audio.stage()
+    let audio_err = Audio.last_error()
+    note("audio start rc=${rc} stage=${stage} error=${audio_err}")
+    let audio_ok = rc == 0
+    // Re-read the status now that the tap exists: this value decides whether silence is
+    // a defect, and it can differ from the preflight above.
+    perm = Audio.permission()
+    note("audio permission=${permission_name(perm)} (${perm}) after start")
+    if audio_ok {
+        // TCCAccessPreflight does not cover process taps, so a denied preflight and a
+        // created tap are both true: the tap exists, the audio it carries may not.
+        note("audio tap created=1 stage=${stage} rate=${format_rate(Audio.rate())} (TCC preflight does not cover process taps)")
+    } else {
+        note("audio tap failed stage=${stage} error=${audio_err} permission=${permission_name(perm)}")
+    }
+
+    let _ = MacHost.prepare_accessory()
+    let title = native_bytes(APP_NAME)
+    status = MacHost.start(title.view_of())
+    note("status item start=${status}")
+
+    let rate = Audio.rate()
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let rms_max = 0.0
+    let peak_max = 0.0
+    let fed = 0u64
+    // B6 evidence, gathered inside the same N-second capture loop: a committed transcript
+    // is fed through the GUI's message path and must survive every tick.
+    let b6 = AppState {}
+    begin_listening(mut b6, 0u64)
+    // begin_listening arms Start; the GUI's service_request consumes it, so the
+    // steady state a timer tick runs in has Request.None.
+    b6.request = Request.None
+    push_transcript(mut b6, "hello")
+    let b6_start_ns = std.sys.Clock.now()
+    let b6_stable_from = 0u64
+    let b6_stable_ns = 0u64
+    let b6_seen = 0u64
+    let b6_iterations = 0u64
+    let b6_stable = false
+    // The segment path, driven through the same pump_live the GUI runs.
+    let live = AppState {}
+    begin_listening(mut live, now_ms())
+    live.request = Request.None
+    live.locale = locale.clone()
+    let seg = Segment {}
+    let chrome = Chrome {}
+    // The meeting record rides chrome.record, through the same open/save/close path the GUI
+    // uses, so this run leaves a real folder a verifier can open instead of a second
+    // implementation of it.
+    let recorded_lines = 0u64
+    let record_root = record_dir.clone()
+    let record_folder = ""
+    let record_id = ""
+    let record_bytes = 0u64
+    let record_json_ok = false
+    let record_audio_ok = false
+    let forced_done = false
+    let forced_at_ms = 0u64
+    let committed_before = ""
+    let live_start_ns = std.sys.Clock.now()
+    let bar_shown_now = false
+    let asr_segments = 0u64
+    // The capture loop runs whenever the tap exists, so the N-second contract holds
+    // whether or not the daemon came up; only the submit path is gated.
+    if audio_ok {
+        rate = Audio.rate()
+        segment_open_at(mut seg, rate)
+        // Opened exactly where the GUI opens it: the tap is up, so its rate is real.
+        let opened = open_recording(record_dir, live.locale, rate)
+        match opened {
+            .Some(r) => {
+                chrome.record = r
+                save_recording(mut chrome.record, mut live, now_ms())
+            }
+            .None => {
+                let why = Recorder.last_error().to_str() catch {
+                    std.Malformed { .. } => "unknown"
+                }
+                note("record skipped: the recorder refused root=${record_dir} error=${why}")
+            }
+        }
+        let steps = seconds * 20u64
+        let i = 0u64
+        while i < steps {
+            MacHost.pump(STEP_SECONDS)
+            let n = drain_into(mut buffer)
+            if n > 0u64 {
+                fed += n
+                let samples: [f32] = std.buf.slice<f32>(buffer, 0u64, n)
+                if asr_ok {
+                    segment_append_block(mut seg, mut live, mut chrome, samples, n, Audio.rms(), now_ms())
+                }
+            }
+            let rms = Audio.rms()
+            let peak = Audio.peak()
+            if rms > rms_max { rms_max = rms }
+            if peak > peak_max { peak_max = peak }
+            // The same message the 100 ms timer sends, then the frame's state read.
+            update_state(mut b6, Msg.Poll, now_ms())
+            b6_iterations += 1u64
+            let shown = b6.transcript.display()
+            if shown == "hello" && b6.phase == Phase.Listening && b6.request == Request.None {
+                if b6_seen == 0u64 { b6_stable_from = std.sys.Clock.now() }
+                b6_seen += 1u64
+                if b6_seen >= 20u64 && b6_stable_ns == 0u64 {
+                    b6_stable_ns = std.sys.Clock.now() - b6_stable_from
+                }
+            } else {
+                b6_seen = 0u64
+                b6_stable_from = 0u64
+            }
+            // The app's own pump, so the segmentation and commit paths are exercised by
+            // the run itself rather than by a copy of them.
+            if asr_ok {
+                let before = live.segments
+                // The GUI's own frame, recovery included, so a run proves the whole path.
+                audio_frame(mut live, mut chrome, mut daemon, mut seg, mut buffer, read_frame())
+                if live.segments > before { asr_segments += live.segments - before }
+            }
+            // The bar sync the GUI runs, only when this run was told to put a bar on screen.
+            // Without the opt-in nothing here may show, update or hide the bar: a verification
+            // run must not cover the user's display, so the loop is the same except for this
+            // call. (`Overlay.font()` is still read below; it is a read-only geometry query and
+            // puts nothing on screen.)
+            if show_bar {
+                sync_bar(mut live, mut chrome)
+                bar_shown_now = chrome.bar_shown
+            }
+            // --force-end-after: close the open segment once, at N seconds, and let the
+            // submit path carry it. A forced boundary is a boundary, never an error.
+            if force_after != 0u64 && !forced_done {
+                let elapsed = (std.sys.Clock.now() - live_start_ns) / 1_000_000u64
+                if elapsed >= force_after * 1000u64 {
+                    committed_before = live.transcript.committed.clone()
+                    forced_done = true
+                    forced_at_ms = elapsed
+                    if asr_ok {
+                        let closed = force_boundary(mut seg, mut live, mut chrome, now_ms())
+                        if closed > 0u64 { asr_segments += 1u64 }
+                    }
+                    note("selftest forced end at=${forced_at_ms}ms committed_before=${committed_before.len()} segments=${live.segments}")
+                }
+            }
+            i += 1u64
+        }
+        // A segment still open when the clock runs out is audio the user said: submit it
+        // rather than discard it, so the run's own report covers the tail.
+        if asr_ok {
+            let closed = force_boundary(mut seg, mut live, mut chrome, now_ms())
+            if closed > 0u64 { asr_segments += 1u64 }
+        }
+        // The meeting closes exactly as the GUI closes it, then the folder is read back:
+        // the record line must describe files that exist, not calls that returned. The id and
+        // folder are taken first, because closing the meeting clears its session.
+        match chrome.record.session {
+            .Some(sess) => {
+                recorded_lines = sess.lines.len()
+                record_id = sess.id.clone()
+            }
+            .None => {
+                recorded_lines = 0u64
+                record_id = ""
+            }
+        }
+        record_folder = chrome.record.dir.clone()
+        close_recording(mut chrome.record, mut live)
+        let b6_wall_ms = (std.sys.Clock.now() - b6_start_ns) / 1_000_000u64
+        b6_stable = b6_seen == b6_iterations && b6_iterations > 0u64 && b6_wall_ms > 1000u64
+        let b6_verdict = verdict_word(b6_stable)
+        note("transcript_persistence injected=\"hello\" iterations=${b6_iterations} wall_ms=${b6_wall_ms} stable_ns=${b6_stable_ns} stable=${b6_verdict}")
+    }
+
+    if !audio_ok {
+        note("transcript_persistence injected=\"hello\" iterations=0 wall_ms=0 stable_ns=0 stable=FAIL")
+    }
+    let samples = Audio.samples()
+    let blocks = Audio.blocks()
+    let channels = Audio.channels()
+    let dropped = Audio.dropped()
+    note("audio samples=${samples} blocks=${blocks} rate=${format_rate(rate)} channels=${channels} rms_max=${format_level(rms_max)} peak_max=${format_level(peak_max)}")
+    note("audio level RMS=${format_level(rms_max)} peak=${format_level(peak_max)}")
+    note("audio forwarded=${fed} dropped=${dropped}")
+
+    Audio.stop()
+    note("audio stopped running=${Audio.running()}")
+
+    // The exit code answers what this code can observe: a tap was created, frames
+    // arrived, the status item is up, and the tick path keeps its text. The audio decision
+    // is a pure function so its rule is pinned by tests rather than living only inside this
+    // run. Transcription is judged by the segments below.
+    let samples_ok = samples > 0u64
+    let signal_ok = peak_max > 0.0
+    let (audio_pass, signal_word) = audio_verdict(audio_ok, samples_ok, signal_ok, perm)
+    let status_ok = status != 0u64
+    note("selftest audio ${verdict_word(audio_pass)} tap=${verdict_word(audio_ok)} samples=${samples} samples_ok=${verdict_word(samples_ok)} signal=${signal_word} permission=${permission_name(perm)}")
+    if audio_ok && samples_ok && !signal_ok {
+        let hint = if perm == 2 {
+            "permission=denied, so this is expected: grant 知了 audio recording in System Settings to hear anything"
+        } else {
+            "system audio may be muted or silent right now"
+        }
+        note("audio warn: the tap delivered pure silence (${samples} frames, peak 0.000); ${hint}")
+    }
+    note("selftest status item ${verdict_word(status_ok)} start=${status}")
+    // Transcription is judged on what the daemon answered, not on the fact that submits were
+    // made: a submit the daemon refused is not a segment, and an empty answer is not text.
+    let asr_pass = asr_ok && Asr.ok_count() > 0u64 && Asr.fail_count() == 0u64
+    note("selftest asr ${verdict_word(asr_pass)} ok=${Asr.ok_count()} failed=${Asr.fail_count()} pending=${Asr.pending()} segments=${asr_segments} last_ms=${Asr.last_ms()}")
+    if !asr_pass {
+        let why = if !asr_ok {
+            daemon.error.clone()
+        } else if Asr.ok_count() == 0u64 {
+            "no segment came back with text (a silent capture, or the daemon refused every submit)"
+        } else {
+            "${Asr.fail_count()} segment(s) failed: ${AsrLink.error()}"
+        }
+        note("asr reason: ${why}")
+    }
+    // The record line: the folder, the lines this run wrote, and whether both files read
+    // back. Everything is checked from the disk, so a folder that was never created cannot
+    // print ok.
+    record_bytes = Recorder.bytes()
+    if !record_folder.is_empty() && !record_id.is_empty() {
+        let json_text = std.sys.Fs.read_text(Record.session_json(record_root, record_id)) catch {
+            std.sys.IoError { .. } => record_read_failure(mut live, "io", record_folder)
+            std.Malformed { .. } => record_read_failure(mut live, "decode", record_folder)
+        }
+        if !json_text.is_empty() {
+            let parsed = from_json(json_text) catch {
+                std.json.Bad { .. } => new_session("", "", "")
+            }
+            // A killed run leaves no `endedAt`, so the record is repaired from the audio that
+            // really sits beside it rather than being reported as an empty meeting.
+            let audio_present = audio_on_disk(record_root, record_id)
+            let (repaired, recovered, recover_why) = recover_session(parsed, audio_present, audio_ended(record_root, record_id, audio_present))
+            if !recover_why.is_empty() { note(recover_why) }
+            record_json_ok = repaired.id == record_id
+                && repaired.lines.len() == recorded_lines
+                && !repaired.title.is_empty()
+                && repaired.ended_at.is_some()
+            if record_json_ok { recorded_lines = repaired.lines.len() }
+        }
+        record_audio_ok = audio_readable(Record.system_audio(record_root, record_id))
+            || audio_readable(finish_audio(record_root, record_id, -1i32))
+    }
+    note(record_selftest_line(record_folder, recorded_lines, record_bytes, verdict_word(record_json_ok), verdict_word(record_audio_ok)))
+    note(record_save_line(record_folder, recorded_lines, record_bytes, record_seconds(Recorder.frames(), chrome.record.rate)))
+    // What a screen share would have seen, from logic.blood so the words cannot drift
+    // from the GUI's. The bar starts hidden now, and a selftest shows nothing unless asked,
+    // so subtitle=hidden is the expected answer here.
+    note(privacy_line(live))
+    if !show_bar {
+        note("overlay=off reason=selftest-opt-in")
+        note("overlay font=${Overlay.font().to_u64()}")
+    } else if bar_shown_now {
+        note(overlay_frame_line())
+        note("overlay font=${Overlay.font().to_u64()}")
+    } else {
+        note("overlay=off reason=broken")
+        note("overlay font=${Overlay.font().to_u64()}")
+    }
+    // The bar must not outlive the run: tear it down before the exit line.
+    Overlay.teardown()
+    // The frame loop's own log, printed line by line before the counts it is judged
+    // against. These are the exact strings append_log stored — one definition, no second
+    // formatter — so a grep of this output and the counters below cannot disagree.
+    let frame_lines = live.log.lines()
+    for line in frame_lines {
+        if !line.trim().is_empty() { note(line) }
+    }
+    note("observed boundaries=${chrome.observed.boundaries} refused=${seg.refused}")
+    note("selftest segments=${live.segments}")
+    // Export runs on the same transcript the run produced, into CICADA_EXPORT_DIR when the
+    // harness set it. A real failure fails the run; it is never reported as written.
+    let export_ok = true
+    match export_transcript(live) {
+        .Done { line } => note(line),
+        .Failed { line, reason } => {
+            export_ok = false
+            note("${line} (${reason})")
+        }
+        .Nothing => note("export skipped: the transcript is empty"),
+    }
+    let record_pass = record_json_ok && record_audio_ok
+    let ok = audio_pass && asr_pass && status_ok && b6_stable && export_ok && record_pass
+    note("cicada-blood selftest end ok=${verdict_bit(ok)}")
+    // Leave no status item or NSApplication behind, on the pass and the fail path alike.
+    MacHost.teardown()
+    note("status item teardown ok")
+    shutdown_daemon(daemon)
+    if ok { 0u8 } else { 1u8 }
+}
+
+/// Pump the native run loop for `n` selftest steps.
+priv fn pump_steps(n: u64) needs { MacHost } {
+    let i = 0u64
+    while i < n {
+        MacHost.pump(STEP_SECONDS)
+        i += 1u64
+    }
+}
+
+/// Drain the audio ring into `buffer` and return how many frames arrived.
+pub fn drain_into(mut buffer: buf<f32>) -> u64 needs { Drain } {
+    let out: [f32] = std.buf.slice_mut<f32>(mut buffer, 0u64, DRAIN_CAP)
+    Drain.next(mut out)
+}
+
+/// The tap's dropped-frame count, which the pump logs when it moves. Behind its own call so
+/// `pump_live` needs no `Audio` and a test can drive the whole frame without a tap.
+fn audio_dropped() -> u64 needs { Audio } {
+    Audio.dropped()
+}
+
+/// A failed read of the record, reported once and answered with "" so the record line prints
+/// json=fail rather than claiming a file that could not be read.
+priv fn record_read_failure(mut s: AppState, kind: str, dir: str) -> str {
+    append_log(mut s, "record read failed kind=${kind} dir=${dir}")
+    ""
+}
+
+@derive(Copy, Eq)
+pub enum AudioOnDisk { None, Aac, M4a, Both }
+
+/// A record read back from disk, repaired if a killed run left it looking empty.
+///
+/// A process killed mid-meeting writes `session.json` on its normal 1.5 s schedule, so the
+/// file on disk has no `endedAt` and — before the live save learned to set it — no
+/// `hasAudio`, while the `.aac` beside it holds the whole meeting. This decides what such a
+/// file really is, from what is on disk rather than from intent, so an already-broken record
+/// is repaired instead of being shown as empty.
+///
+/// `has_aac` and `has_m4a` are whether each audio file exists beside `session.json`. A
+/// missing `endedAt` WITH audio is a meeting that was interrupted: it is marked ended at its
+/// last write and `hasAudio` is set. A missing `endedAt` with NO audio is genuinely empty and
+/// is left alone. A record that already has `endedAt` is never touched.
+///
+/// Answers the session, whether it was recovered, and the line to log (empty when nothing
+/// happened), so a repaired meeting is visible rather than silently normalised.
+pub fn recover_session(s: Session, audio: AudioOnDisk, ended: Option<str>) -> (Session, bool, str) {
+    if s.ended_at.is_some() { return (s.clone(), false, "") }
+    let present = match audio {
+        .None => return (s.clone(), false, ""),
+        .Aac => "system.aac",
+        .M4a => "system.m4a",
+        .Both => "system.m4a",
+    }
+    let recovered = s.clone()
+    // The audio file's own modification time is the last encoder flush, within a second of
+    // the kill, so a recovered meeting shows roughly how long it really ran. `started_at`
+    // would make every recovered meeting read as zero length, which is a value someone will
+    // eventually display. It is only the fallback, for a stat that failed or a path that
+    // vanished between the check and the read, so this is never empty.
+    let end = match ended {
+        .Some(iso) => iso,
+        .None => s.started_at.clone(),
+    }
+    recovered.ended_at = .Some(end.clone())
+    recovered.has_audio = true
+    let why = "record recovered id=${recovered.id} reason=no-endedAt audio=${present} ended=${end}"
+    (recovered, true, why)
+}
+
+/// The audio file's modification time as the RFC 3339 string the record wants, or `.None`
+/// when it cannot be read. The path is the one `AudioOnDisk` selected, so `.Both` reads the
+/// `.m4a` — the newer, finished artifact — exactly as the recovered line names it.
+///
+/// Formatted the way `iso_now` formats a close, to whole seconds, so a recovered `endedAt`
+/// and a real one are the same shape and a reader cannot tell them apart by their spelling.
+pub fn audio_ended(root: str, id: str, audio: AudioOnDisk) -> Option<str> needs { std.sys.Fs } {
+    let path = match audio {
+        .None => return .None,
+        .Aac => finish_audio(root, id, -1i32),
+        .M4a => Record.system_audio(root, id),
+        .Both => Record.system_audio(root, id),
+    }
+    let info = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let ns = (info.modified.ns / 1_000_000_000i64) * 1_000_000_000i64
+    .Some(std.time.format_rfc3339(std.time.Timestamp { ns: ns }))
+}
+
+/// Whether this meeting has audio on disk right now: the `.aac` while it records, or the
+/// `.m4a` after a rewrap. Both are real audio, so the live save and the tolerant reader ask
+/// the same question and get the same answer. Pure path building plus `audio_readable`.
+pub fn record_audio_on_disk(root: str, id: str) -> bool needs { std.sys.Fs } {
+    audio_readable(Record.system_audio(root, id)) || audio_readable(finish_audio(root, id, -1i32))
+}
+
+pub fn audio_on_disk(root: str, id: str) -> AudioOnDisk needs { std.sys.Fs } {
+    let aac = audio_readable(finish_audio(root, id, -1i32))
+    let m4a = audio_readable(Record.system_audio(root, id))
+    if aac && m4a { return .Both }
+    if m4a { return .M4a }
+    if aac { return .Aac }
+    .None
+}
+
+/// Whether `path` holds a recording: the file exists and has bytes in it. A missing file, an
+/// empty one and an unreadable one all answer false, so the record line cannot claim audio
+/// that is not there. The rewrap's own success is checked by the `.m4a` being readable; a
+/// failed rewrap leaves the `.aac`, which this accepts just the same.
+priv fn audio_readable(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    info.len > 0u64
+}
+
+/// "PASS" or "FAIL" for a selftest line.
+priv fn verdict_word(ok: bool) -> str {
+    if ok { "PASS" } else { "FAIL" }
+}
+
+/// "yes" or "no" for a selftest observation line.
+priv fn yes_no(ok: bool) -> str {
+    if ok { "yes" } else { "no" }
+}
+
+/// 1 or 0 for the selftest's machine-readable end line.
+priv fn verdict_bit(ok: bool) -> u64 {
+    if ok { 1u64 } else { 0u64 }
+}
+
+/// A sample rate with no exponent, e.g. "48000" or "44100.0".
+priv fn format_rate(rate: f64) -> str {
+    let out = ""
+    if !(rate > 0.0) || std.f64.is_nan(rate) {
+        out.push("0")
+        return out
+    }
+    let whole = rate.to_u64()
+    out.push_u64(whole)
+    let frac = ((rate - whole.to_f64()) * 10.0 + 0.5).to_u64()
+    if frac > 0u64 && frac < 10u64 {
+        out.push(".")
+        out.push_u64(frac)
+    }
+    out
+}
+
+/// The locale tag with anything but ASCII letters, digits and '-' dropped, so a
+/// malformed preference cannot produce an unusable recognizer identifier.
+priv fn clean_locale(tag: str) -> str {
+    let out = ""
+    let i = 0u64
+    while i < tag.len() {
+        let c = tag.byte(i)
+        if c < 128u8 {
+            let keep = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8
+            if keep { out.push_byte(c) }
+        }
+        i += 1u64
+    }
+    if out.is_empty() { "zh-CN" } else { out }
+}
+pub fn overlay_frame_line() -> str needs { Overlay } {
+    let out: [i32; 4] = [0, 0, 0, 0]
+    let n = Overlay.frame(mut out)
+    if n < 4u64 {
+        return "overlay frame=none reason=no-window"
+    }
+    let line = "overlay frame="
+    line.push("x=")
+    line.push_i64(out[0].to_i64())
+    line.push(" y=")
+    line.push_i64(out[1].to_i64())
+    line.push(" w=")
+    line.push_i64(out[2].to_i64())
+    line.push(" h=")
+    line.push_i64(out[3].to_i64())
+    line
+}
+// ---------------------------------------------------------------------------
+// Rich-text export
+// ---------------------------------------------------------------------------
+
+/// Write the transcript through export.blood's one entry point and answer the line to
+/// log, or the reason there is none. Nothing is reported as written that the filesystem
+/// did not accept, and an empty transcript is not a failure.
+pub fn export_transcript(s: AppState) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    // One instant for both the title and the file stem, so they cannot disagree about when
+    // the meeting was. The title is never the transcript: a document titled with the first
+    // recognizer sentence is worse than one with a plain date.
+    let now_ns = std.sys.Clock.wall().ns
+    let title = meeting_title(now_ns)
+    let doc = Document.from_transcript(title, s.transcript.display())
+    let stem = export_stem(now_ns / 1_000_000_000i64)
+    let outcome = export_to(doc, std.sys.Env.var_non_empty(EXPORT_ENV), std.sys.Env.var_non_empty("HOME"), stem)
+    with_total(outcome)
+}
+
+/// The export line with the total byte count the scope names (`bytes=`), keeping the
+/// per-file split the reviewer preferred. Done here rather than in export.blood so the
+/// writer's own contract stays as its owner wrote it.
+pub fn with_total(o: Outcome) -> Outcome {
+    match o {
+        // `add_total` borrows its argument and answers owned text, so no copy is needed here.
+        .Done { line } => .Done { line: add_total(line) },
+        .Failed { line, reason } => .Failed { line: add_total(line), reason: reason.clone() },
+        .Nothing => .Nothing,
+    }
+}
+
+/// Append `bytes=<sum>` before the trailing `time=` when both per-file counts are present.
+pub fn add_total(line: str) -> str {
+    let docx_at = find_field(line, "docx_bytes=")
+    let html_at = find_field(line, "html_bytes=")
+    if docx_at == 0u64 || html_at == 0u64 { return line.clone() }
+    let docx = parse_u64_at(line, docx_at + "docx_bytes=".len())
+    let html = parse_u64_at(line, html_at + "html_bytes=".len())
+    let time_at = find_field(line, "time=")
+    let head = if time_at == 0u64 { line.clone() } else { line[0u64..time_at - 1u64].clone() }
+    let tail = if time_at == 0u64 { "" } else { line[time_at..].clone() }
+    let out = "${head} bytes=${docx + html}"
+    if !tail.is_empty() { out.push(" "); out.push(tail) }
+    out
+}
+
+/// The byte offset of `field` in `line`, or 0 when it is absent. 0 is unambiguous because
+/// a real field never starts at offset 0 in these lines.
+///
+/// Both ends of the candidate slice must be character boundaries. The export line carries
+/// the Chinese 知了 stem, so a byte-wise scan that sliced at every offset would trap on the
+/// first multi-byte character it landed in the middle of, and every export would end in
+/// `utf8_boundary` instead of a claim line.
+priv fn find_field(line: str, field: str) -> u64 {
+    let i = 0u64
+    while i + field.len() <= line.len() {
+        if line.is_char_boundary(i) && line.is_char_boundary(i + field.len()) && line[i..i + field.len()] == field {
+            return i
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+/// Parse the decimal number that starts at `at`; 0 when there is none.
+priv fn parse_u64_at(line: str, at: u64) -> u64 {
+    let n = 0u64
+    let i = at
+    while i < line.len() {
+        let c = line.byte(i)
+        if c < 48u8 || c > 57u8 { break }
+        n = n * 10u64 + (c - 48u8).to_u64()
+        i += 1u64
+    }
+    n
+}
+
+/// Whether `piece` repeats the last committed paragraph rather than adding new speech.
+///
+/// ASR re-transcribes the same sentence with small differences (a dropped particle, a
+/// different homophone), so equality and `ends_with` are both too strict: the first misses
+/// every re-wording, and the second only catches an exact tail. Comparison is on normalised
+/// text (last paragraph, no whitespace or punctuation, ASCII lowercased), and a repeat is
+/// one side containing the other or an edit distance inside a small relative budget, so one
+/// changed character in a short sentence is a repeat while a genuinely new sentence is not.
+pub fn repeats_last(committed: str, piece: str) -> bool {
+    if committed.is_empty() || piece.is_empty() { return false }
+    // The exact-duplicate case the old guard already handled: keep it as the fast path.
+    if committed.ends_with(piece) { return true }
+    let a = normalise_for_compare(last_paragraph(committed))
+    let b = normalise_for_compare(piece)
+    if a.is_empty() || b.is_empty() { return false }
+    // Containment is a repeat only when the shorter side is substantial. A one-character
+    // committed line ("对") is contained in almost any new sentence, and swallowing that
+    // would delete the opening word of the next thing said.
+    let shorter = if a.len() < b.len() { a.len() } else { b.len() }
+    let longer = if a.len() < b.len() { b.len() } else { a.len() }
+    if (a.contains(b) || b.contains(a)) && shorter * 4u64 >= longer { return true }
+    // One edit per eight characters, at least one: 9 chars tolerate 1 change, 40 tolerate 5.
+    let budget = if shorter / 8u64 > 1u64 { shorter / 8u64 } else { 1u64 }
+    edit_distance(a, b) <= budget
+}
+
+/// The text after the final newline: the paragraph a repeat would duplicate.
+pub fn last_paragraph(text: str) -> str {
+    let i = text.len()
+    while i > 0u64 {
+        if text.byte(i - 1u64) == 10u8 { return text[i..].clone() }
+        i -= 1u64
+    }
+    text.clone()
+}
+
+/// `text` with whitespace and sentence punctuation removed and ASCII lowercased, so a
+/// dropped 的-adjacent comma or a trailing 。 cannot make two equal sentences look different.
+pub fn normalise_for_compare(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if is_compare_noise(c) { continue }
+        // ASCII letters are lowercased; everything else (CJK included) is kept as is.
+        if c >= 65u32 && c <= 90u32 {
+            out.push_char(std.text.Char(c + 32u32))
+        } else {
+            out.push_char(std.text.Char(c))
+        }
+    }
+    out
+}
+
+/// Punctuation and spaces that carry no words, so they are ignored when comparing.
+priv fn is_compare_noise(c: u32) -> bool {
+    if c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 { return true }
+    match c {
+        0xFF0Cu32 => true, // ，
+        0x3002u32 => true, // 。
+        0x3001u32 => true, // 、
+        0xFF1Bu32 => true, // ；
+        0xFF1Au32 => true, // ：
+        0xFF01u32 => true, // ！
+        0xFF1Fu32 => true, // ？
+        0x2026u32 => true, // …
+        0x2014u32 => true, // —
+        0x201Cu32 => true, // “
+        0x201Du32 => true, // ”
+        0x2018u32 => true, // ‘
+        0x2019u32 => true, // ’
+        0x300Au32 => true, // 《
+        0x300Bu32 => true, // 》
+        0xFF08u32 => true, // （
+        0xFF09u32 => true, // ）
+        0x2Eu32 => true, // .
+        0x2Cu32 => true, // ,
+        0x3Bu32 => true, // ;
+        0x3Au32 => true, // :
+        0x21u32 => true, // !
+        0x3Fu32 => true, // ?
+        0x27u32 => true, // '
+        0x22u32 => true, // "
+        0x28u32 => true, // (
+        0x29u32 => true, // )
+        0x2Du32 => true, // -
+        _ => false,
+    }
+}
+
+/// Levenshtein distance over two short strings. Sentences are well under a hundred
+/// characters and this runs once per final, never per frame, so the quadratic cost is
+/// irrelevant next to reading it.
+pub fn edit_distance(a: str, b: str) -> u64 {
+    if a == b { return 0u64 }
+    if a.is_empty() { return b.len() }
+    if b.is_empty() { return a.len() }
+    // Two rolling rows: the previous and the current, so memory is O(len(b)).
+    let prev: Vec<u64> = Vec.with_capacity(b.len() + 1u64)
+    let j = 0u64
+    while j <= b.len() {
+        prev.push(j)
+        j += 1u64
+    }
+    let i = 1u64
+    while i <= a.len() {
+        let cur: Vec<u64> = Vec.with_capacity(b.len() + 1u64)
+        cur.push(i)
+        let k = 1u64
+        while k <= b.len() {
+            let cost = if a.byte(i - 1u64) == b.byte(k - 1u64) { 0u64 } else { 1u64 }
+            let del = prev[k] + 1u64
+            let ins = cur[k - 1u64] + 1u64
+            let sub = prev[k - 1u64] + cost
+            let best = del
+            if ins < best { best = ins }
+            if sub < best { best = sub }
+            cur.push(best)
+            k += 1u64
+        }
+        prev = cur
+        i += 1u64
+    }
+    prev[b.len()]
+}
+
+/// `知了 YYYY-MM-DD HH:MM` in the user's own zone, from a wall-clock instant in ns. The
+/// zone offset comes from the clock service; a host that cannot report one falls back to
+/// UTC rather than failing the export over a title.
+pub fn meeting_title(now_ns: i64) -> str needs { std.sys.Clock } {
+    let stamp = std.time.Timestamp { ns: now_ns }
+    let offset = std.sys.Clock.zone_offset(stamp) catch {
+        std.sys.IoError { .. } => 0i64
+    }
+    let shifted = std.time.Timestamp { ns: now_ns.saturating_add(offset.saturating_mul(1_000_000_000i64)) }
+    let dt = std.time.utc(shifted)
+    "知了 ${std.time.format_civil(dt, "%Y-%m-%d %H:%M")}"
+}
+
+/// The menu's 导出富文本: export, then log what happened either way. A failure is logged
+/// as the reason, never as a success line.
+pub fn export_now(mut s: AppState) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match export_transcript(s) {
+        // The Failed line already names the directory, the OS reason and the path.
+        .Done { line } => append_log(mut s, line),
+        .Failed { line, reason } => append_log(mut s, "${line} (${reason})"),
+        .Nothing => append_log(mut s, "export skipped: the transcript is empty"),
+    }
+}
+
+/// Drain menu actions from the native host into the runner.
+priv fn drain_actions(mut s: AppState, mut chrome: Chrome, mut runner: ui.app.Runner<WinId, Msg>) needs { MacHost, MenuHost, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let code = MacHost.poll_action()
+    while code != 0u64 {
+        if code == ACTION_EXPORT {
+            // Export needs the file system, which update_state cannot hold: it runs here,
+            // where the loop has the authority, and a failure is logged, never swallowed.
+            export_now(mut s)
+        } else if code == ACTION_OPEN_RECORD_FOLDER {
+            // Same reason: Finder needs the file system to check the folder exists before
+            // the app claims it opened it.
+            let _ = open_record_folder(mut s)
+        } else if code == ACTION_TOGGLE_SUBTITLE {
+            // The menu's toggle is the only thing that may show the bar, so its choice is
+            // the one written down. update_state cannot hold the file system, so the write
+            // happens here; a refused write is logged and the in-memory value stands.
+            let _ = runner.send(mut s, WinId.Panel, Msg.NativeAction(code), on_message)
+            let save_why = save_subtitle_visible(chrome.record_root, s.subtitle_visible)
+            if !save_why.is_empty() { append_log(mut s, save_why) }
+        } else {
+            let _ = runner.send(mut s, WinId.Panel, Msg.NativeAction(code), on_message)
+        }
+        // The click only enqueued an action; repaint the checkmarks from what the app
+        // actually did, so the menu never shows a state the app is not in.
+        sync_menu(mut s, mut chrome)
+        code = MacHost.poll_action()
+    }
+}
+
+/// The status item's icon follows the phase, and only changes when it must.
+priv fn sync_status(mut s: AppState) needs { MacHost } {
+    let desired = match s.phase {
+        .Idle => STATUS_IDLE,
+        .Listening => STATUS_LISTENING,
+        .Error => STATUS_ERROR,
+    }
+    if s.status_sent == desired { return }
+    s.status_sent = desired
+    let _ = MacHost.set_status(desired)
+}
+
+/// Whether the subtitle bar belongs on screen: only while listening, and only when the
+/// menu has not hidden it. Every other combination must leave nothing over a video, so
+/// this is the single rule the bar's visibility follows.
+pub fn bar_should_show(phase: Phase, subtitle_visible: bool) -> bool {
+    phase == Phase.Listening && subtitle_visible
+}
+
+/// The frame loop's log of what it observed, for a selftest's own counts. The numbers move on
+/// the exact branch that writes the line they count, so a counter cannot sit at 0 over a log
+/// full of `segment boundary` lines.
+@derive(Copy)
+pub struct Observed {
+    /// `asr error=` lines emitted.
+    pub errors: u64 = 0
+    /// `segment boundary` lines emitted.
+    pub boundaries: u64 = 0
+}
+
+/// What this run has already told the native chrome, so each call happens only when its
+/// value really changed. AppState stays pure logic; the native side's memory lives here.
+pub struct Chrome {
+    /// The bar is on screen right now.
+    pub bar_shown: bool = false
+    /// The text the bar was last given.
+    pub bar_text: str = ""
+    /// The 共享屏幕时让对方看到 state last written to the log.
+    pub privacy_logged: u64 = 99
+    /// The 字幕条 checkmark last painted.
+    pub subtitle_sent: u64 = 99
+    /// The 共享屏幕时让对方看到 checkmark last painted.
+    pub capture_sent: u64 = 99
+    /// The meeting being recorded, if one is open. Lives here rather than in AppState because
+    /// AppState is pure logic and the record writes files.
+    pub record: Recording = Recording {}
+    /// Where meetings are kept, resolved once at startup from `--record-dir=` or the default.
+    pub record_root: str = ""
+    /// What this run's frame loop really observed: the error and boundary lines it emitted.
+    /// Read by the selftest's `observed` line, so the printed numbers cannot come from a
+    /// field that never moves.
+    pub observed: Observed = Observed {}
+    /// The audio dropped-frame counter last logged, so a run proves it stayed at 0 instead of
+    /// the loss being invisible.
+    pub dropped_logged: u64 = 0
+    /// One bring-up is in flight. Set when the pump requests a recovery and cleared when the
+    /// attempt returns, so a slow daemon cannot turn a per-frame observation into a storm of
+    /// launches. This is the single-flight guard, and it is the only reason a second request
+    /// in the same outage is refused.
+    pub recovering: bool = false
+    /// This outage has already been answered with one attempt. Cleared by the next successful
+    /// segment, so a daemon that comes back is allowed to die and be recovered again later,
+    /// while a daemon that stays dead is reported once and not retried every frame.
+    pub outage_handled: bool = false
+}
+
+/// The bar's text: the tail of the transcript, at most two lines' worth of bytes. The
+/// newest words matter most, so an over-long line loses its head, never its end.
+pub fn bar_text(display: str) -> str {
+    let lines = count_lines(display)
+    let tail = if lines > BAR_MAX_LINES { last_lines(display, BAR_MAX_LINES) } else { display.clone() }
+    if tail.len() > BAR_TEXT_CAP { trim_front(tail, BAR_TEXT_CAP) } else { tail }
+}
+
+/// How many lines `text` holds; an empty string is no line at all.
+priv fn count_lines(text: str) -> u64 {
+    if text.is_empty() { return 0u64 }
+    let n = 1u64
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 10u8 { n += 1u64 }
+        i += 1u64
+    }
+    n
+}
+
+/// The newest `keep` lines of `text`.
+priv fn last_lines(text: str, keep: u64) -> str {
+    let want = count_lines(text) - keep
+    let seen = 0u64
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 10u8 {
+            seen += 1u64
+            if seen == want { return text[i + 1u64..].clone() }
+        }
+        i += 1u64
+    }
+    text.clone()
+}
+
+/// Keep the bar's visibility, its text and its privacy in step with the state, once per
+/// frame. Privacy is applied before the first show, so the bar never appears in a capture
+/// even for one frame; the text is only sent when it changed and the bar is really up,
+/// because a write to a hidden window does nothing and each call crosses into AppKit.
+/// What the bar should do this frame, as a value, so the decision is testable without the
+/// overlay service. `Hide` means order it out and forget its text; `Show` means put it up
+/// with the transcript's tail; `Update` means the bar is already up and its text moved;
+/// `Leave` means nothing changed.
+@derive(Copy, Eq, Show)
+pub enum BarStep { Leave, Hide, Show, Update }
+
+/// The frame's bar decision. A selftest that was not told to show a bar passes `allowed`
+/// false and every step is `Leave`, so the overlay's show/update entry points are never
+/// reached: that is what keeps a verification run off the user's screen.
+///
+/// `allowed` is false for the default selftest, and true for the GUI and for
+/// `--selftest-bar`. Everything else is the existing rule: the bar is up only while
+/// listening, only when the user turned 字幕条 on, and only when it is not already up with
+/// the same text.
+pub fn bar_step(s: AppState, c: Chrome, allowed: bool) -> BarStep {
+    if !allowed { return .Leave }
+    if !bar_should_show(s.phase, s.subtitle_visible) {
+        if c.bar_shown { return .Hide }
+        return .Leave
+    }
+    let text = bar_text(s.transcript.display())
+    if !c.bar_shown { return .Show }
+    if text != c.bar_text { return .Update }
+    .Leave
+}
+
+priv fn sync_bar(mut s: AppState, mut c: Chrome) needs { Overlay } {
+    // The exposure flag, not the raw visibility: the bar's own visibility is the "private"
+    // switch, so a share sees the bar only when the user opted in. Applied before show so
+    // the order on the first frame is set_private -> show, belt and braces with the
+    // window being born private in native/overlay.m.
+    let private_on = if screen_share_private(s) { 1u64 } else { 0u64 }
+    if s.privacy_sent != private_on {
+        Overlay.set_private(private_on)
+        s.privacy_sent = private_on
+    }
+    match bar_step(s, c, true) {
+        .Leave => {}
+        .Hide => {
+            // Out of Listening, or the menu hid it: nothing may stay over the video. This is
+            // also the shutdown path's last word on the bar.
+            Overlay.hide()
+            c.bar_shown = false
+            c.bar_text = ""
+        }
+        .Show => {
+            let text = bar_text(s.transcript.display())
+            let bytes = native_bytes(text)
+            let _ = Overlay.show(bytes.view_of())
+            // Read back what the window server reports instead of assuming the order landed.
+            c.bar_shown = Overlay.visible() == 1u64
+            c.bar_text = text
+            if !c.bar_shown { append_log(mut s, "bar show refused by the window server") }
+        }
+        .Update => {
+            // Only a bar that is really on screen gets text, so a hidden window is never written.
+            if Overlay.visible() == 1u64 {
+                let text = bar_text(s.transcript.display())
+                let bytes = native_bytes(text)
+                let _ = Overlay.update(bytes.view_of())
+                c.bar_text = text
+            }
+        }
+    }
+}
+
+/// Write the privacy line when what a screen share would see has changed. The line comes
+/// from logic.blood so the selftest and the GUI can never disagree about it. It goes to the
+/// log file at once, not into s.log, so a user who flips the opt-in sees the result without
+/// waiting for the next exit.
+pub fn log_privacy(mut s: AppState, mut c: Chrome) needs { std.sys.Fs, std.sys.Stdio } {
+    let desired = if s.capture_visible { 1u64 } else { 0u64 }
+    if c.privacy_logged == desired { return }
+    c.privacy_logged = desired
+    append_file(GUI_LOG_PATH, "${privacy_line(s)}\n")
+}
+
+/// Paint the two menu checkmarks from real state. A click only enqueues an action, so
+priv fn sync_menu(mut s: AppState, mut c: Chrome) needs { MenuHost } {
+    let subtitle = if s.subtitle_visible { 1u64 } else { 0u64 }
+    if c.subtitle_sent != subtitle {
+        c.subtitle_sent = subtitle
+        let _ = MenuHost.set_subtitle_shown(subtitle)
+    }
+    let capture = if s.capture_visible { 1u64 } else { 0u64 }
+    if c.capture_sent != capture {
+        c.capture_sent = capture
+        let _ = MenuHost.set_capture_shown(capture)
+    }
+}
+priv fn open_signals() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int, std.sys.Signal.Hup])?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Whether a quit signal is pending. Never blocks.
+priv fn take_signal(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
+    let pending = std.sys.Signals.try_recv(w) catch {
+        std.sys.IoError { .. } => Option<std.sys.Signal>.None
+    }
+    pending.is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Daemon lifecycle: probe, adopt or launch, claim, and the release on quit
+// ---------------------------------------------------------------------------
+
+/// The state a bring-up is in, read from another thread by the panel.
+@derive(Copy, Eq, Show)
+pub enum Bring {
+    Idle
+    Probing
+    Ready
+    Failed
+}
+
+/// What a bring-up left behind, shared with the frame loop that is drawing the panel while
+/// it runs. The mutex is the only shared mutable state in this file, and it exists because
+/// `Asr.start` can block for up to 2 s on a wedged daemon: on the main thread that is a
+/// frozen panel and a status item that does not answer, which is not acceptable for a menu-bar
+/// app whose whole point is to be always available.
+pub struct Board {
+    pub state: Bring = Bring.Idle
+    pub port: i32 = ASR_PORT_DEFAULT
+    /// True when this run started the daemon rather than adopting one. It changes what the
+    /// log says and nothing else: the release path is identical, because the daemon's own
+    /// watchdog decides when it exits.
+    pub ours: bool = false
+    /// The panel's words when the bring-up failed; "" when it worked.
+    pub error: str = ""
+    /// The path the launcher spawned, for the log: it is the argv the child really received.
+    pub spawned: str = ""
+    /// The path that was found on disk, whether this run launched it or adopted a daemon that
+    /// was already answering. Reported so a reader can see which file the app resolved.
+    pub resolved: str = ""
+}
+
+/// Run one bring-up on the CALLING THREAD: probe, then adopt or launch, then wait for health
+/// and claim the daemon. Writes every step into `board` so a reader can follow it, and never
+/// panics on a failure — a failure is `Bring.Failed` plus the words to show.
+///
+/// Blocking, deliberately, and every caller knows it. `bring_up_daemon` is the only wrapper,
+/// used by the Start path, the recovery path and the headless selftests, so the decision has
+/// one implementation. The common case is one probe answering in microseconds (the daemon is
+/// up and only the client lost its session); the expensive case is a cold launch, which can
+/// wait the full `ASR_START_BUDGET_MS` on the calling thread.
+///
+/// A non-blocking bring-up is NOT available here and the reason is worth keeping: a detached
+/// thread would need `std.sys.Thread.spawn`, whose `entry: (move A) -> T` takes no `needs`, so
+/// its closure cannot hold `AsrLink`. Running it off the main thread needs either a
+/// `needs`-capable thread primitive or a probe behind a C shim, and neither exists today. Until
+/// one does, this blocks, and that cost is stated rather than hidden behind a comment claiming
+/// a fork that never happens.
+fn bring_up(shared: view std.sync.Shared<std.sync.Mutex<Board>>, pid: u64) needs { AsrLink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let port = asr_port(std.sys.Env.var_non_empty(ASR_PORT_ENV))
+    std.sync.Shared.with_mutex(shared, |mut b| {
+        b.port = port
+        b.state = Bring.Probing
+    })
+    // The probe is first and decides everything: a daemon that already answers is adopted,
+    // never joined by a second one.
+    let healthy = AsrLink.start(port) == 0i32
+    let exe = exe_path()
+    let candidates = daemon_candidates(exe)
+    let daemon_path = first_existing(candidates)
+    let has_uv = if healthy { true } else { uv_available() }
+    let plan = launch_plan(LaunchInputs { healthy: healthy, uv: has_uv, daemon: !daemon_path.is_empty() })
+    std.sync.Shared.with_mutex(shared, |mut b| { b.resolved = daemon_path.clone() })
+    if plan == .NoUv || plan == .NoDaemon {
+        let why = launch_error(plan, port, daemon_path)
+        std.sync.Shared.with_mutex(shared, |mut b| {
+            b.state = Bring.Failed
+            b.error = why.clone()
+        })
+        return
+    }
+    let ours = plan == .Launch
+    if ours {
+        // Spawn, do not wait: the daemon runs until the last owner is gone, and a parent that
+        // waited would block this thread for the whole meeting.
+        let cmd = daemon_command(daemon_path, port, pid)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null
+            stdout: std.sys.Stream.Null
+            stderr: std.sys.Stream.Null
+            own_group: false
+            reset_sigpipe: false
+            detached: false
+        }) catch {
+            std.sys.IoError { .. } => {
+                std.sync.Shared.with_mutex(shared, |mut b| {
+                    b.state = Bring.Failed
+                    b.error = "启动本地识别失败：${daemon_path}（端口 ${port}）"
+                    b.spawned = daemon_path.clone()
+                })
+                return
+            }
+        }
+        // Detached at once: the daemon outlives this app by design (it waits ~2 s for its
+        // watchdog to notice the last owner is gone), and a handle this process kept would
+        // either block the quit path or leave a zombie behind.
+        // A detached handle must be consumed either way: on success it is released, and on the
+        // one platform that can refuse (Windows) the error hands the child back, which is then
+        // aborted rather than leaked. The payload is destructured by field because that is what
+        // marks the linear handle consumed.
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_pid) => {}
+            .Err(std.sys.IoDetachError { child, error }) => {
+                let _ = error
+                std.sys.IoChild.abort(move child)
+            }
+        }
+        std.sync.Shared.with_mutex(shared, |mut b| {
+            b.ours = true
+            b.spawned = daemon_path.clone()
+        })
+        // Wait for readiness on the budget, re-probing. Readiness is the probe's 0, which
+        // native/asr.m answers only for HTTP 200 with service == "cicada-local-asr": never
+        // `loaded`, which stays false until the first transcription.
+        let waited = 0u64
+        let ready = false
+        while waited < ASR_START_BUDGET_MS {
+            if AsrLink.start(port) == 0i32 {
+                ready = true
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(ASR_PROBE_INTERVAL_MS.to_i64()))
+            waited += ASR_PROBE_INTERVAL_MS
+        }
+        if !ready {
+            // Another app may have won the uvicorn bind while this one was starting; the loser
+            // exits with code 3 and the winner owns the port. There is no lock file because
+            // the bind is the lock, so the honest check is one last probe: a daemon that
+            // answers is adopted, and only silence is a failure.
+            if AsrLink.start(port) == 0i32 { ready = true }
+        }
+        if !ready {
+            std.sync.Shared.with_mutex(shared, |mut b| {
+                b.state = Bring.Failed
+                b.error = "本地识别启动超时（${ASR_START_BUDGET_MS / 1000u64}s）：uv run ${daemon_path}（端口 ${port}）"
+            })
+            return
+        }
+    }
+    // Health is ok, whether we launched it or adopted it: register this process as an owner.
+    // A daemon whose owner set was never populated is never exited by its own watchdog, so a
+    // failed claim is an orphan in the making and is surfaced rather than swallowed.
+    let claim_rc = AsrLink.claim(port, pid)
+    std.sync.Shared.with_mutex(shared, |mut b| {
+        b.state = Bring.Ready
+        b.error = if claim_rc == 0i32 { "" } else { "本地识别已就绪，但登记失败 rc=${claim_rc}：${AsrLink.error()}（端口 ${port}）" }
+        b.ours = ours
+    })
+}
+
+/// Bring the daemon up and wait for the answer, for a run that has no frame loop to keep
+/// alive (the headless selftests). `now_ms` is unused today and kept so both callers name the
+/// same inputs; the board's clock is the probe loop's own.
+pub fn bring_up_daemon(pid: u64, now_ms: u64) -> Daemon needs { AsrLink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let _ = now_ms
+    let board = std.sync.Shared.new_mutex(Board {})
+    bring_up(board, pid)
+    let d = Daemon {}
+    d.port = std.sync.Shared.with_mutex(board, |b| { b.port })
+    d.error = std.sync.Shared.with_mutex(board, |b| { b.error.clone() })
+    d.launched.ours = std.sync.Shared.with_mutex(board, |b| { b.ours })
+    d.launched.port = d.port
+    d.path = std.sync.Shared.with_mutex(board, |b| { b.resolved.clone() })
+    std.sync.Shared.release_mutex(move board)
+    d
+}
+
+/// The daemon's own log line for a bring-up, so a run says what it adopted or launched.
+pub fn daemon_line(d: Daemon) -> str {
+    "asr daemon port=${d.port} ours=${yes_no(d.launched.ours)} path=${d.path} error=${d.error}"
+}
+
+/// End this run's relationship with the daemon: release the owner entry, and terminate the
+/// child only when this run started it. Never `/unload`: the daemon's own watchdog exits it
+/// about two seconds after its last owner is gone, and unloading would let one app's quit kill
+/// a daemon another app is still using. An adopted daemon is therefore left exactly as found.
+pub fn shutdown_daemon(d: Daemon) needs { AsrLink, std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let pid = std.sys.Process.pid().to_u64()
+    let rc = AsrLink.release(d.port, pid)
+    if rc != 0i32 {
+        append_file(GUI_LOG_PATH, "asr release failed rc=${rc} port=${d.port} pid=${pid}\n")
+    }
+    // No unload, and no kill: the daemon exits itself about two seconds after its last owner
+    // is gone, and that watchdog is the only shutdown authority. Killing here would end a
+    // daemon another app has since adopted, and `/unload` would unload a model still in use.
+    AsrLink.stop()
+}
+
+// ---------------------------------------------------------------------------
+// The frame: drain, accumulate, submit, commit
+// ---------------------------------------------------------------------------
+
+/// One frame's inputs, read once before the pump acts on them.
+///
+/// Passed in rather than read inside `pump_live` so a test can drive the frame's whole
+/// decision path with a chosen clock and level. A live tap is otherwise the only way in,
+/// which is how a missing call site stayed invisible behind a green suite.
+@derive(Copy)
+pub struct Frame {
+    /// Monotonic ms for this frame; the pump's only clock.
+    pub now: u64 = 0
+    /// The tap's RMS for this frame, which the pause test reads.
+    pub rms: f64 = 0.0
+    /// The tap's running totals, so the meter is drawn from the same frame read.
+    pub samples: u64 = 0
+    pub blocks: u64 = 0
+    pub rate: f64 = 48000.0
+}
+
+/// Read this frame's inputs from the native services.
+pub fn read_frame() -> Frame needs { Audio, std.sys.Clock } {
+    Frame {
+        now: now_ms()
+        rms: Audio.rms()
+        samples: Audio.samples()
+        blocks: Audio.blocks()
+        rate: Audio.rate()
+    }
+}
+
+/// One drained block into the open segment.
+///
+/// The block is appended in full or the segment is submitted first: an append that does not
+/// fit closes the segment early and submits what it holds, so no frame is ever dropped
+/// because the buffer ran out. That early close is what makes the submitted frame counts add
+/// up to the frames the tap delivered, which is the property the tests pin.
+///
+/// The signal gate is the accumulator's (`segment_note_level`), and it is opened per BLOCK
+/// rather than per frame: a turn can carry several drained buffers, and the quietest one must
+/// not close a segment the loud one opened.
+pub fn segment_append_block(mut seg: Segment, mut s: AppState, mut c: Chrome, block: [f32], count: u64, rms: f64, now: u64) -> bool needs { AsrLink } {
+    if count == 0u64 { return false }
+    segment_note_level(mut seg, mut s, rms, now)
+    let closed = false
+    let left = count
+    let from = 0u64
+    while left > 0u64 {
+        if segment_room(seg) == 0u64 {
+            // Full: submit what it holds and keep going with the rest of this block.
+            if submit_segment(mut seg, mut s, mut c, now) > 0u64 { closed = true }
+        }
+        let room = segment_room(seg)
+        if room == 0u64 { break }
+        let take = if left < room { left } else { room }
+        let stored = segment_append(mut seg, block, from, take)
+        from += stored
+        left -= stored
+        if stored == 0u64 { break }
+    }
+    closed
+}
+
+/// The boundary: submit the open segment's audio, then empty the accumulator and move the
+/// clock. Answers whether a boundary really happened, so a caller's counter moves only on the
+/// branch that logs it.
+///
+/// The order is the whole property: the view is taken while the buffer still holds the audio,
+/// the submit consumes it, and only then is the buffer cleared and `note_segment` moved the
+/// clock. Clearing first is how a boundary silently drops a segment; clearing twice is how a
+/// block is submitted twice.
+pub fn submit_segment(mut seg: Segment, mut s: AppState, mut c: Chrome, now: u64) -> u64 needs { AsrLink } {
+    if !segment_has_signal(seg) {
+        // Nothing above the floor in this segment: a silent room submits nothing and logs no
+        // boundary. This is the whole point of the signal gate.
+        segment_begin(mut seg)
+        return 0u64
+    }
+    let frames = seg.len
+    if frames == 0u64 {
+        segment_begin(mut seg)
+        return 0u64
+    }
+    let length = segment_ms(s, now)
+    let audio = segment_view(seg)
+    let lang = native_bytes(clean_locale(s.locale))
+    // The segment's own rate, not the tap's: `--selftest-file` has no tap, and its audio is at
+    // the file's rate. Declaring the wrong one is not a transcription failure the daemon can
+    // report: it is a rate mismatch that produces plausible-looking text from the wrong pitch.
+    let ticket = AsrLink.submit(audio, seg.rate, lang.view_of())
+    let _ = segment_take(mut seg)
+    if ticket == 0u64 {
+        // The daemon refused the segment (its queue is full, or it went away). That is lost
+        // audio, so it is counted and said out loud rather than dropped in silence.
+        seg.refused += 1u64
+        // Ticket 0 from a session-less client is the one refusal that means "the daemon is
+        // gone". The pump turns it into one recovery attempt.
+        seg.daemon_gone = true
+        append_log(mut s, "segment refused bytes=${frames * 4u64} at=${length}ms error=${AsrLink.error()}")
+        note_segment(mut s, now)
+        return frames
+    }
+    note_segment(mut s, now)
+    append_log(mut s, "segment boundary n=${s.segments} at=${length}ms frames=${frames}")
+    c.observed.boundaries += 1u64
+    frames
+}
+
+/// Force a boundary on the open segment whatever its age, for a run that is ending (Stop, or
+/// the tail of a selftest). Answers whether it submitted anything.
+pub fn force_boundary(mut seg: Segment, mut s: AppState, mut c: Chrome, now: u64) -> u64 needs { AsrLink } {
+    submit_segment(mut seg, mut s, mut c, now)
+}
+
+/// Move audio into segments and finished segments into the panel, for one frame.
+///
+/// Drain policy: the ring is drained only while listening, and drained in a LOOP until it
+/// answers less than `DRAIN_CAP`. One call per turn is not enough: the shell's timer runs at
+/// 100 ms while listening, which is 4800 frames at 48 kHz, and a single 4096-frame call would
+/// leave 704 frames in the ring every turn and overflow it after about 19 s of continuous
+/// audio. The ring drops silently when it is full, and the meeting recording rides the same
+/// drain, so that loss would also be missing from `system.m4a`.
+///
+/// Commit policy: a segment's text arrives whole, once, after the segment closed, so there is
+/// no partial to merge and no hypothesis to reconcile. Each finished segment becomes exactly
+/// one committed line and exactly one record line, at the same place, so the panel and the
+/// record cannot disagree.
+pub fn pump_live(mut s: AppState, mut c: Chrome, mut seg: Segment, mut buffer: buf<f32>, f: Frame) -> bool needs { Audio, Drain, AsrLink, Recorder, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    // Answers whether this frame saw evidence that the daemon is gone, which is the pump's
+    // input to the recovery decision. The decision itself is the caller's: one place owns the
+    // single-flight guard, and it is not inside a function called every 100 ms.
+    let now = f.now
+    let n = drain_into(mut buffer)
+    let mut_block: [f32] = std.buf.slice<f32>(buffer, 0u64, n)
+    let first_rms = f.rms
+    if n > 0u64 {
+        segment_append_block(mut seg, mut s, mut c, mut_block, n, first_rms, now)
+    }
+    // The loop: keep draining while a full buffer came back. `DRAIN_CAP` is sized so this
+    // normally runs once, and only a slipped turn or a faster tap spills into a second pass.
+    let more = n
+    while more == DRAIN_CAP {
+        let m = drain_into(mut buffer)
+        if m > 0u64 {
+            let block: [f32] = std.buf.slice<f32>(buffer, 0u64, m)
+            segment_append_block(mut seg, mut s, mut c, block, m, f.rms, now)
+        }
+        more = m
+    }
+    // The boundary decision, after the audio is in: a segment closes on a pause once it has
+    // signal, or at the 20 s cap once it has signal. Both arms require signal, so a quiet
+    // room never submits and never logs a boundary.
+    if segment_closed(segment_has_signal(seg), silence_ms(s, now), segment_ms(s, now), f.rms) {
+        let _ = submit_segment(mut seg, mut s, mut c, now)
+    }
+    // One poll per frame: whatever finished becomes a line here, in the order it finished.
+    let polled_now = poll_once()
+    let poll_failed = polled_now.kind == Polled.Failed
+    match polled_now.kind {
+        .Text => {
+            let line = polled_now.text
+            let committed = commit_segment(mut s, line)
+            if !committed.is_empty() {
+                record_final(mut c.record, committed, s.locale, now, new_record_id(std.sys.Clock.wall().ns))
+                append_log(mut s, "asr ok ms=${AsrLink.last_ms()} bytes=${committed.len()}")
+            }
+        }
+        .Empty => {
+            // A completed silent segment: nothing to say and nothing to commit. Logged once so
+            // a run can tell "the daemon answered empty" from "the daemon never answered".
+            append_log(mut s, "asr ok empty ms=${AsrLink.last_ms()}")
+        }
+        .Failed => {
+            c.observed.errors += 1u64
+            append_log(mut s, "asr error=${AsrLink.error()}")
+        }
+        .None => {}
+    }
+    // Evidence the daemon is gone, measured rather than guessed, and read from the two places
+    // that observe it:
+    //  - a REFUSED submit. native/asr.m answers ticket 0 with the reason "not started" only
+    //    when it holds no session, which is what a dead daemon leaves behind. A full queue is
+    //    NOT this case: it returns a valid ticket and merely sets the error string, so ticket 0
+    //    is specifically "no session" and cannot be confused with back-pressure.
+    //  - a FAILED poll, which is what a dead daemon produces once the request on the wire
+    //    cannot connect.
+    // A merely slow daemon produces neither: it answers later, with text.
+    let gone = seg.daemon_gone || poll_failed
+    seg.daemon_gone = false
+    // The dropped-frame counter, logged when it moves: a nonzero value means the tap
+    // outran the drain and the recording lost those frames too.
+    let dropped = audio_dropped()
+    if dropped != c.dropped_logged {
+        c.dropped_logged = dropped
+        append_log(mut s, "audio dropped=${dropped} samples=${f.samples}")
+    }
+    apply_tick(mut s, f.rms, f.samples, f.blocks, f.rate)
+    if save_due(c.record, now) {
+        save_recording(mut c.record, mut s, now)
+    }
+    // A segment that came back proves the transcriber works, so the next outage is allowed its
+    // own attempt. Without this a daemon that died once could never be recovered a second time.
+    if polled_now.kind == Polled.Text { c.outage_handled = false }
+    gone
+}
+
+/// One finished segment's text into the committed transcript, answering the line it
+/// committed or "" when there was nothing to commit.
+///
+/// This is the one place a segment becomes text, so the panel and the record cannot drift:
+/// the answer is what `record_final` writes. The repeat guard is kept because the daemon can
+/// hear the same sentence twice when a segment boundary falls inside it, and a transcript
+/// that prints the same sentence twice is wrong in the same way it was under streaming ASR.
+pub fn commit_segment(mut s: AppState, text: str) -> str {
+    let piece = text.trim().clone()
+    if piece.is_empty() { return "" }
+    if repeats_last(s.transcript.committed, piece) { return "" }
+    s.transcript.finish(piece)
+    piece
+}
+
+// ---------------------------------------------------------------------------
+// --selftest-file: transcribe a WAV through the production segment path
+// ---------------------------------------------------------------------------
+
+/// A WAV file's PCM, as the segment path takes it.
+pub struct Wav {
+    pub rate: f64 = 0.0
+    pub channels: u64 = 0
+    /// Interleaved float samples, exactly as the file holds them, scaled to -1..1.
+    pub samples: Vec<f32> = Vec.new<f32>()
+    /// The failure line; "" when the parse worked.
+    pub error: str = ""
+}
+
+/// Read a little-endian u32 at `at`.
+fn u32_at(bytes: Vec<u8>, at: u64) -> u32 {
+    let b0 = bytes[at].to_u32()
+    let b1 = bytes[at + 1u64].to_u32() << 8u32
+    let b2 = bytes[at + 2u64].to_u32() << 16u32
+    let b3 = bytes[at + 3u64].to_u32() << 24u32
+    b0 | b1 | b2 | b3
+}
+
+/// Read a little-endian u16 at `at`.
+fn u16_at(bytes: Vec<u8>, at: u64) -> u16 {
+    (bytes[at].to_u16()) | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+/// Parse a canonical PCM WAV: RIFF/WAVE, one `fmt ` chunk with format 1 and 16-bit samples,
+/// then the `data` chunk. Anything else is refused with a line naming what was found rather
+/// than guessed at, because a wrong interpretation would transcribe noise and look like a
+/// recognizer failure.
+///
+/// Mono and stereo are both accepted; stereo is mixed to mono here, at the file's own rate,
+/// and the caller resamples nothing: native/asr.m does that, once, for every submit.
+pub fn parse_wav(bytes: Vec<u8>) -> Wav {
+    let w = Wav {}
+    if bytes.len() < 44u64 {
+        w.error = "WAV too short (${bytes.len()} bytes)"
+        return w
+    }
+    let riff = [bytes[0], bytes[1], bytes[2], bytes[3]]
+    let wave = [bytes[8], bytes[9], bytes[10], bytes[11]]
+    if riff != [82u8, 73u8, 70u8, 70u8] {
+        w.error = "not a RIFF file"
+        return w
+    }
+    if wave != [87u8, 65u8, 86u8, 69u8] {
+        w.error = "RIFF but not WAVE"
+        return w
+    }
+    let at = 12u64
+    let format = 0u16
+    let channels = 0u16
+    let rate = 0u32
+    let bits = 0u16
+    let data_at = 0u64
+    let data_len = 0u64
+    let seen_fmt = false
+    let seen_data = false
+    let pos = at
+    while pos + 8u64 <= bytes.len() {
+        let id = [bytes[pos], bytes[pos + 1u64], bytes[pos + 2u64], bytes[pos + 3u64]]
+        let size = u32_at(bytes, pos + 4u64).to_u64()
+        let body = pos + 8u64
+        if body + size > bytes.len() {
+            // A truncated tail is the last chunk's problem, not the file's: the data chunk
+            // this parser reads is bounded by the bytes that really exist.
+            if !seen_data {
+                w.error = "truncated chunk at ${pos}"
+                return w
+            }
+            break
+        }
+        if id == [102u8, 109u8, 116u8, 32u8] {
+            // "fmt "
+            if size < 16u64 {
+                w.error = "fmt chunk too short (${size})"
+                return w
+            }
+            format = u16_at(bytes, body)
+            channels = u16_at(bytes, body + 2u64)
+            rate = u32_at(bytes, body + 4u64)
+            bits = u16_at(bytes, body + 14u64)
+            seen_fmt = true
+        } else if id == [100u8, 97u8, 116u8, 97u8] {
+            // "data"
+            data_at = body
+            data_len = size
+            seen_data = true
+            break
+        }
+        // Chunks are word-aligned: an odd size is followed by one pad byte.
+        pos = body + size + (size % 2u64)
+    }
+    if !seen_fmt {
+        w.error = "no fmt chunk"
+        return w
+    }
+    if !seen_data {
+        w.error = "no data chunk"
+        return w
+    }
+    if format != 1u16 {
+        w.error = "not PCM (format ${format}); only 16-bit PCM is supported"
+        return w
+    }
+    if bits != 16u16 {
+        w.error = "not 16-bit (${bits}-bit); only 16-bit PCM is supported"
+        return w
+    }
+    if channels == 0u16 {
+        w.error = "no channels"
+        return w
+    }
+    if rate == 0u32 {
+        w.error = "no sample rate"
+        return w
+    }
+    w.rate = rate.to_f64()
+    w.channels = channels.to_u64()
+    let frames = data_len / (2u64 * channels.to_u64())
+    let out: Vec<f32> = Vec.with_capacity<f32>(frames)
+    let i = 0u64
+    while i < frames {
+        let base = data_at + i * 2u64 * channels.to_u64()
+        let sum = 0.0
+        let ch = 0u64
+        while ch < channels.to_u64() {
+            let raw = u16_at(bytes, base + ch * 2u64)
+            // Two's-complement 16-bit to -1..1, with the asymmetric scale the format needs:
+            // -32768 maps to -1 and 32767 to just under 1.
+            let value = if raw >= 32768u16 { raw.to_i32() - 65536i32 } else { raw.to_i32() }
+            sum = sum + value.to_f64() / 32768.0
+            ch += 1u64
+        }
+        out.push((sum / channels.to_f64()).to_f32())
+        i += 1u64
+    }
+    w.samples = out
+    w
+}
+
+/// Read and parse the WAV at `path`, answering a `Wav` whose `error` names the failure.
+pub fn read_wav(path: str) -> Wav needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => {
+            let w = Wav {}
+            w.error = "cannot read ${path}"
+            return w
+        }
+    }
+    parse_wav(bytes)
+}
+
+/// The chunk a `--selftest-file` run cuts its audio into: ten seconds. Long enough to hold
+/// several sentences, short enough that a run shows several segments and the per-segment
+/// lines are evidence rather than one summary.
+pub const FILE_CHUNK_MS: u64 = 10_000
+
+/// `--selftest-file=<wav>`: the acceptance evidence for the ASR path, with no tap, no
+/// speakers, no microphone and no window.
+///
+/// The samples go through the SAME accumulation and submission code the live frame uses
+/// (`segment_append_block` and `submit_segment`), not a copy of it: the point of this run is
+/// to prove the production path, and a second implementation would prove only itself. The
+/// difference is where the boundaries come from: a file has no live meter, so a boundary is
+/// forced every FILE_CHUNK_MS of audio, and a quiet stretch of at least SEGMENT_PAUSE_MS ends
+/// a segment exactly as it does live.
+///
+/// Prints one line per segment and a summary, and exits non-zero when no segment produced
+/// text or any produced line was empty.
+pub fn run_selftest_file(path: str, record_dir: str) -> u8 needs { MacHost, AsrLink, Asr, Audio, Recorder, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Process } {
+    std.sys.write_text(SELFTEST_LOG_PATH, "") catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cicada-blood: cannot truncate ${SELFTEST_LOG_PATH}; this run is not logged")
+    }
+    let _ = record_dir
+    // No bar and no status item in this mode: a verification run puts nothing on screen, and
+    // saying so is part of the output a verifier greps.
+    note("overlay=off reason=selftest")
+    note("cicada-blood selftest-file begin path=${path}")
+    let wav = read_wav(path)
+    if !wav.error.is_empty() {
+        note("asr FAIL wav=${wav.error}")
+        note("cicada-blood selftest-file end ok=0")
+        return 1u8
+    }
+    note("asr wav rate=${format_rate(wav.rate)} channels=${wav.channels} frames=${wav.samples.len()} seconds=${format_seconds(wav.samples.len(), wav.rate)}")
+
+    let daemon = bring_up_daemon(std.sys.Process.pid().to_u64(), now_ms())
+    note(daemon_line(daemon))
+    if !daemon.error.is_empty() {
+        note("asr FAIL daemon=${daemon.error}")
+        note("cicada-blood selftest-file end ok=0")
+        shutdown_daemon(daemon)
+        return 1u8
+    }
+
+    let locale = read_locale()
+    let s = AppState {}
+    begin_listening(mut s, 0u64)
+    s.request = Request.None
+    s.locale = locale.clone()
+    let c = Chrome {}
+    let seg = Segment {}
+    segment_open_at(mut seg, wav.rate)
+
+    let total = wav.samples.len()
+    let frames_per_chunk = (wav.rate * (FILE_CHUNK_MS.to_f64() / 1000.0)).to_u64()
+    let per_block = (wav.rate * (STEP_SECONDS)).to_u64()
+    let block_cap = if per_block == 0u64 { 1u64 } else { per_block }
+
+    let ok = 0u64
+    let failed = 0u64
+    let empty = 0u64
+    let max_ms = 0u64
+    // Printed `asr segment=` lines only, so a verifier can grep the output and get this number.
+    let printed = 0u64
+    // Forced boundaries the run asked for: the chunk cuts plus the pauses and the tail. A
+    // separate number from `printed` because a boundary the daemon refused prints no line.
+    let boundaries = 0u64
+    let chunks = 0u64
+    let since_chunk = 0u64
+    let at = 0u64
+    let quiet_run = 0u64
+    // Frames in the segment the next answer belongs to, so its `bytes=` is the PCM payload and
+    // not the text length. A text length of 18 bytes beside a 4.7 s clip is what let a green
+    // verdict sit on audio the daemon never heard.
+    let submitted_frames = 0u64
+    // The chunk size is printed so a reader knows how many forced boundaries the clip can
+    // produce rather than inferring it from the duration, and so a short clip's run is
+    // visibly a tail-only run.
+    note("asr file chunk_ms=${FILE_CHUNK_MS} frames_per_chunk=${frames_per_chunk}")
+    while at < total {
+        let n = if total - at < block_cap { total - at } else { block_cap }
+        let view: [f32] = wav.samples.view_of()[at..at + n]
+        // The block's own level is the gate's input, exactly as the live frame's rms is.
+        let level = block_level(view)
+        // A stretch of sub-floor audio at least SEGMENT_PAUSE_MS long closes an open segment,
+        // the same rule the live pause arm applies.
+        if level <= RMS_FLOOR {
+            quiet_run += n
+        } else {
+            quiet_run = 0u64
+        }
+        let quiet_ms = (quiet_run.to_f64() / wav.rate * 1000.0).to_u64()
+        let _ = segment_append_block(mut seg, mut s, mut c, view, n, level, at_ms(at, wav.rate))
+        since_chunk += n
+        at += n
+        let chunk_due = since_chunk >= frames_per_chunk
+        let pause_due = segment_has_signal(seg) && quiet_ms >= SEGMENT_PAUSE_MS
+        if chunk_due || pause_due {
+            if chunk_due { chunks += 1u64 }
+            let before = c.observed.boundaries
+            submitted_frames = force_boundary(mut seg, mut s, mut c, at_ms(at, wav.rate))
+            since_chunk = 0u64
+            quiet_run = 0u64
+            if c.observed.boundaries > before {
+                boundaries += 1u64
+                let outcome = drain_results(mut s, mut c, wav.rate, printed, submitted_frames)
+                ok += outcome.ok
+                failed += outcome.failed
+                empty += outcome.empty
+                if outcome.max_ms > max_ms { max_ms = outcome.max_ms }
+                printed += outcome.printed
+                // A daemon that died between segments is recovered here, on the same rule and
+                // the same one-attempt-per-outage guard the live frame uses. The file run has
+                // no frame loop, so this is its equivalent of `audio_frame`'s trigger.
+                recover_if_gone(mut s, mut c, mut daemon, seg.daemon_gone || outcome.failed > 0u64)
+            }
+        }
+    }
+    // The tail: whatever is still open is submitted, and its answer printed.
+    let tail_before = c.observed.boundaries
+    submitted_frames = force_boundary(mut seg, mut s, mut c, at_ms(at, wav.rate))
+    if c.observed.boundaries > tail_before { boundaries += 1u64 }
+    let outcome = drain_results(mut s, mut c, wav.rate, printed, submitted_frames)
+    ok += outcome.ok
+    failed += outcome.failed
+    empty += outcome.empty
+    if outcome.max_ms > max_ms { max_ms = outcome.max_ms }
+    printed += outcome.printed
+    recover_if_gone(mut s, mut c, mut daemon, seg.daemon_gone || outcome.failed > 0u64)
+    // The meeting's own log, printed the way the tap selftest prints it: a recovery is only
+    // evidence if the run says it happened, and `asr recovered` / `asr recovery failed` are the
+    // two lines that distinguish "came back" from "stayed dead".
+    for line in s.log.lines() {
+        if !line.trim().is_empty() { note(line) }
+    }
+    note("asr ok=${ok} failed=${failed} empty=${empty} segments=${printed} boundaries=${boundaries} chunks=${chunks} latency_ms=${max_ms}")
+    // `ok` is the only pass term: it counts segments that came back with text, and a reader can
+    // check it against the `asr segment=` lines. `printed` is that same count by construction,
+    // so testing it too would be a second name for one condition.
+    let pass = ok > 0u64 && failed == 0u64 && empty == 0u64
+    // Which term failed, so a reader does not have to guess between a dead daemon, a natural
+    // pause, and boundary logic that never fired.
+    let reason = if failed > 0u64 {
+        "daemon-failed"
+    } else if empty > 0u64 {
+        "empty-segment"
+    } else if ok == 0u64 {
+        "no-segments"
+    } else {
+        "ok"
+    }
+    note("asr verdict pass=${verdict_word(pass)} reason=${reason}")
+    note("cicada-blood selftest-file end ok=${verdict_bit(pass)}")
+    shutdown_daemon(daemon)
+    if pass { 0u8 } else { 1u8 }
+}
+
+/// `at` frames into the file, as the monotonic ms the segment clocks use.
+fn at_ms(at: u64, rate: f64) -> u64 {
+    if !(rate > 0.0) { return 0u64 }
+    (at.to_f64() / rate * 1000.0).to_u64()
+}
+
+/// A block's level, as the same RMS the tap reports: root of the mean square. The gate uses
+/// it exactly as it uses the live meter's reading.
+pub fn block_level(samples: [f32]) -> f64 {
+    if samples.len() == 0u64 { return 0.0 }
+    let sum = 0.0
+    for x in samples {
+        let v = x.to_f64()
+        if std.f64.is_nan(v) { continue }
+        sum = sum + v * v
+    }
+    (sum / samples.len().to_f64()).sqrt()
+}
+
+/// What one drain of finished segments produced, for the file run's summary. Named for this
+/// file's job because `Outcome` is export.blood's.
+@derive(Copy)
+pub struct AsrTally {
+    pub ok: u64 = 0
+    pub failed: u64 = 0
+    pub empty: u64 = 0
+    pub max_ms: u64 = 0
+    pub printed: u64 = 0
+    /// Frames in the segment this answer belongs to, and the rate they were declared at.
+    pub frames: u64 = 0
+    pub rate: f64 = 0.0
+}
+
+/// Poll every finished segment and print one line per segment, in FIFO order.
+///
+/// The daemon transcribes on its own queue, so a submit is answered later, not on the next
+/// poll. This therefore waits for in-flight work with a bounded budget: a run that printed
+/// nothing because it polled too early would report `no-segments` on audio the daemon was
+/// about to transcribe, which is the most misleading failure this mode can produce.
+///
+/// The line is the acceptance evidence's shape: `asr segment=n bytes=<n> ms=<n> text="..."`,
+/// where `bytes` is the committed line's own length, so a reader can tell an empty answer from
+/// a missing one. A failure prints `asr segment=n failed error=...` and counts.
+pub fn drain_results(mut s: AppState, mut c: Chrome, rate: f64, base: u64, frames: u64) -> AsrTally needs { AsrLink, Recorder, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let _ = rate
+    let o = AsrTally {}
+    o.frames = frames
+    o.rate = rate
+    // Every submitted segment is answered or fails; the wait is for that, not for a deadline.
+    let waited = 0u64
+    let more = true
+    while more {
+        let p = poll_once()
+        match p.kind {
+            .Text => {
+                o.ok += 1u64
+                o.printed += 1u64
+                let ms = AsrLink.last_ms()
+                if ms > o.max_ms { o.max_ms = ms }
+                let text = p.text.trim().clone()
+                let committed = commit_segment(mut s, text)
+                if !committed.is_empty() {
+                    record_final(mut c.record, committed, s.locale, now_ms(), new_record_id(std.sys.Clock.wall().ns))
+                }
+                // `frames` and `rate` make the line falsifiable: the frame count proves audio
+                // was sent and the rate proves it was labelled correctly. Without them a text
+                // length cannot distinguish "real audio, model wrong" from "no audio, model
+                // hallucinating", which is how a 3x-speed pitch error passed as a green run.
+                note("asr segment=${base + o.printed} frames=${frames} rate=${format_rate(rate)} bytes=${frames * 4u64} ms=${ms} text=\"${committed}\"")
+            }
+            .Empty => {
+                o.empty += 1u64
+                let ms = AsrLink.last_ms()
+                if ms > o.max_ms { o.max_ms = ms }
+                note("asr segment=${base + o.printed + o.empty} frames=${frames} rate=${format_rate(rate)} bytes=${frames * 4u64} ms=${ms} text=\"\"")
+            }
+            .Failed => {
+                o.failed += 1u64
+                note("asr segment=${base + o.printed + o.empty + o.failed} failed error=${AsrLink.error()}")
+            }
+            .None => {
+                // Nothing finished yet. Wait while a segment is still in flight, on a bounded
+                // budget so a wedged daemon cannot hang a verification run.
+                if AsrLink.pending() == 0u64 || waited >= ASR_START_BUDGET_MS {
+                    more = false
+                } else {
+                    std.sys.Clock.sleep(std.time.millis(20i64))
+                    waited += 20u64
+                }
+            }
+        }
+    }
+    o
+}
+
+/// Milliseconds since an arbitrary fixed origin; only differences are used.
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+// ---------------------------------------------------------------------------
+// GUI run loop
+// ---------------------------------------------------------------------------
+
+/// Start or stop the native audio tap and the ASR session for `s.request`.
+/// The audio tap decides the phase: a tap failure is an Error, and so is a daemon that could
+/// not be brought up, because a meeting that cannot transcribe must not claim to be listening.
+///
+/// The meeting record opens with the tap and closes before the tap stops, so the recording
+/// holds exactly the frames that were captured. A recorder that refuses does not stop the
+/// transcript: the meeting is then simply not kept, and the log says why.
+priv fn service_request(mut s: AppState, mut c: Chrome, mut daemon: Daemon, mut seg: Segment) needs { Audio, AsrLink, Recorder, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } {
+    match s.request {
+        Request.Start => {
+            s.request = Request.None
+            let locale = clean_locale(s.locale)
+            s.locale = locale.clone()
+            // The daemon comes first: a tap with no transcriber produces a recording and no
+            // text, and the user would see "正在听" over an empty panel.
+            if daemon.error.is_empty() {
+                let pid = std.sys.Process.pid().to_u64()
+                daemon = bring_up_daemon(pid, now_ms())
+                if !daemon.error.is_empty() {
+                    let why = daemon.error.clone()
+                    fail_listening(mut s, why)
+                    append_log(mut s, daemon.error)
+                    return
+                }
+            }
+            let rc = Audio.start()
+            if rc != 0 {
+                let message = "音频采集失败 (stage=${Audio.stage()} error=${Audio.last_error()} permission=${permission_name(Audio.permission())})"
+                fail_listening(mut s, message)
+                append_log(mut s, message)
+                return
+            }
+            // begin_listening arms the Start request again; this frame is doing it.
+            begin_listening(mut s, now_ms())
+            s.request = Request.None
+            segment_open_at(mut seg, Audio.rate())
+            segment_begin(mut seg)
+            // The tap is running, so its rate is real. A meeting that was already open (a
+            // Start while listening) is not reopened: that would split one meeting in two.
+            if c.record.session.is_none() {
+                let opened = open_recording(c.record_root, s.locale, Audio.rate())
+                match opened {
+                    .Some(r) => {
+                        c.record = r
+                        // The first session.json lands now, so a meeting that is killed at
+                        // once still leaves a record with its title and start time.
+                        save_recording(mut c.record, mut s, now_ms())
+                    }
+                    .None => {
+                        let why = Recorder.last_error().to_str() catch {
+                            std.Malformed { .. } => "unknown"
+                        }
+                        append_log(mut s, "record skipped: the recorder refused root=${c.record_root} error=${why}")
+                    }
+                }
+            }
+            append_log(mut s, "asr start ok port=${daemon.port} locale=${s.locale}")
+        }
+        Request.Stop => {
+            s.request = Request.None
+            // The open segment is audio the user just said. Stop cannot wait for a pause, so
+            // it is submitted now rather than discarded: the answer arrives after the phase
+            // leaves Listening, and the commit path still turns it into a line.
+            let now = now_ms()
+            if segment_has_signal(seg) {
+                let _ = force_boundary(mut seg, mut s, mut c, now)
+            }
+            let discarded = stop_discards_open_segment(false, 0u64, Audio.rate())
+            let _ = discarded
+            // Close the meeting before the tap stops, so the last drained frames are already
+            // in the file the rewrap reads.
+            close_recording(mut c.record, mut s)
+            Audio.stop()
+            stop_listening(mut s)
+            append_log(mut s, "asr stop segments=${s.segments}")
+        }
+        Request.None => {}
+    }
+}
+
+/// One frame's audio: drain, accumulate, submit, commit — and, when that frame saw the
+/// transcriber go away, one recovery attempt.
+///
+/// Extracted from `pump_frame` so a test drives this exact path rather than re-implementing
+/// its guard. A test that copies the decision cannot fail when the call site stops calling it,
+/// which is precisely the hole the first version of the recovery test had.
+pub fn audio_frame(mut s: AppState, mut chrome: Chrome, mut daemon: Daemon, mut seg: Segment, mut buffer: buf<f32>, f: Frame) needs { Audio, AsrLink, Drain, Recorder, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Env } {
+    let gone = pump_live(mut s, mut chrome, mut seg, mut buffer, f)
+    // The transcriber going away mid-meeting is recoverable, so it is recovered here — once
+    // per outage, with one attempt at a time. `daemon` is the value the meeting is using; a
+    // bring-up replaces it, so every later submit goes to the daemon that came back.
+    recover_if_gone(mut s, mut chrome, mut daemon, gone)
+}
+
+/// The trigger both paths use: recover when the daemon is gone, on the same rule.
+///
+/// `audio_frame` calls this for the live frame and the file run calls it after a drain, so
+/// "one attempt per outage" has one implementation rather than two that can drift.
+pub fn recover_if_gone(mut s: AppState, mut chrome: Chrome, mut daemon: Daemon, gone: bool) needs { AsrLink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if should_recover(chrome, gone) {
+        recover_daemon(mut s, mut chrome, mut daemon)
+    }
+}
+
+/// Whether this frame should start a recovery attempt.
+///
+/// Pure, and the single definition of the rule: `pump_frame` calls it and the test calls it,
+/// so a test cannot pass while the call site has been changed to ignore its answer. The two
+/// conditions are the single-flight guard (one attempt at a time, so a slow daemon cannot
+/// become a launch storm) and the per-outage mark (one attempt per outage, so a daemon that
+/// cannot come back is reported once rather than retried every 100 ms).
+pub fn should_recover(c: Chrome, gone: bool) -> bool {
+    gone && !c.recovering && !c.outage_handled
+}
+
+/// One recovery attempt for a transcriber that went away mid-meeting.
+///
+/// Called from the frame loop, not from the pump: `pump_live` runs every 100 ms and only
+/// observes, so the decision and its guard live in one place that runs once per frame.
+///
+/// ONE attempt per outage, not a loop. A retry loop here would recreate the rev-3 bug that
+/// spent a whole meeting opening and closing a session 31 times: a daemon that cannot come
+/// back must say so once, and the meeting carries on recording audio without text.
+///
+/// `bring_up_daemon` is the same blocking call the Start path uses. It is bounded by
+/// `ASR_START_BUDGET_MS` and, in the common case (the daemon is up and only the client lost its
+/// session), by one probe that answers in microseconds. A detached thread is not available
+/// here: `std.sys.Thread.spawn` takes a closure that cannot hold services, so the probe has to
+/// run on the calling thread.
+fn recover_daemon(mut s: AppState, mut chrome: Chrome, mut daemon: Daemon) needs { AsrLink, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    chrome.recovering = true
+    chrome.outage_handled = true
+    let before_ok = AsrLink.ok_count()
+    let fresh = bring_up_daemon(std.sys.Process.pid().to_u64(), now_ms())
+    chrome.recovering = false
+    if fresh.error.is_empty() {
+        // The meeting now talks to the daemon that came back. Its counters start at zero, so a
+        // reader of `ok` sees this session's work rather than a sum across a restart.
+        daemon = fresh
+        append_log(mut s, "asr recovered port=${daemon.port} ours=${yes_no(daemon.launched.ours)} ok_before=${before_ok}")
+    } else {
+        // One line, in the meeting's own log, and the panel says it too. Nothing is retried
+        // until a segment comes back, which is what re-arms the next attempt.
+        let why = fresh.error.clone()
+        append_log(mut s, "asr recovery failed error=${why}")
+        if s.phase == Phase.Listening { s.error = why }
+    }
+}
+
+/// Keep the panel's recording status current, once per frame: whether a meeting is open,
+/// how long it has run, how many lines it holds and where it lives. Pure state, read by the
+/// badge and by menu action 8, so the panel and the folder action can never disagree.
+pub fn sync_record_state(mut s: AppState, c: Chrome) needs { Recorder } {
+    s.record_active = c.record.session.is_some()
+    s.record_folder = c.record.dir.clone()
+    let frames = Recorder.frames()
+    let rate = c.record.rate
+    s.record_secs = record_seconds(frames, rate)
+    match c.record.session {
+        .Some(sess) => { s.record_lines = sess.lines.len() }
+        .None => { s.record_lines = 0u64 }
+    }
+}
+
+/// Open the current meeting's folder in Finder (menu action 8), and log what really
+/// happened. An empty folder is a refusal, not an empty success: the app never claims it
+/// opened something it did not. The native call answers 1 only once the URL reached
+/// NSWorkspace; whether the folder exists is checked here, because a missing folder must be
+/// reported rather than silently replaced by its nearest parent.
+pub fn open_record_folder(mut s: AppState) -> bool needs { MenuHost, std.sys.Fs } {
+    if s.record_folder.is_empty() {
+        append_log(mut s, "record folder open failed: no meeting folder yet")
+        return false
+    }
+    let folder = s.record_folder.clone()
+    let exists = std.sys.Fs.exists(folder) catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        append_log(mut s, "record folder open failed dir=${folder} reason=missing")
+        return false
+    }
+    let bytes = native_bytes(folder)
+    if MenuHost.open_folder(bytes.view_of()) == 0u64 {
+        append_log(mut s, "record folder open failed dir=${folder} reason=host-refused")
+        return false
+    }
+    append_log(mut s, "record folder opened dir=${folder}")
+    true
+}
+
+/// Run the panel until the user quits. `record_dir` is the meeting root `main` resolved from
+/// `--record-dir=` or the default, so one run keeps every meeting in one place.
+pub fn run_gui(record_dir: str) -> u8 needs { MacHost, Audio, Asr, AsrLink, Drain, Recorder, Overlay, MenuHost, ui.WindowHost, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let s = AppState {}
+    let chrome = Chrome {}
+    s.locale = read_locale()
+    chrome.record_root = record_dir.clone()
+    // Seed 字幕条 from the preferences file before the first frame, so a relaunch shows
+    // what the user last chose. Every read failure answers hidden, and a failure is logged
+    // rather than swallowed.
+    let (subtitle_on, pref_why) = load_subtitle_visible(chrome.record_root)
+    s.subtitle_visible = subtitle_on
+    if !pref_why.is_empty() { append_file(GUI_LOG_PATH, "${pref_why}\n") }
+    // The startup line carries the privacy state itself, before any window exists, so the
+    // log always says what a screen share would have seen from the very first moment.
+    append_file(GUI_LOG_PATH, "start locale=${s.locale} ${privacy_line(s)} record_root=${chrome.record_root} pid=${std.sys.Process.pid()}\n")
+    // Already reported above; the next write happens only when the user flips the opt-in.
+    chrome.privacy_logged = if s.capture_visible { 1u64 } else { 0u64 }
+    // SIGTERM, SIGINT and SIGHUP quit through the loop instead of killing the process,
+    // so the tap, the daemon owner entry and the status item are always torn down. A
+    // watcher that cannot open is reported and the loop runs without signal handling
+    // rather than skipping the app.
+    let watcher = open_signals()
+    let daemon = Daemon {}
+    match move watcher {
+        .Some(w) => {
+            run_loop(mut s, mut chrome, mut daemon, w)
+            // The watcher stays open through shutdown: a SIGTERM that arrives while the
+            // tap is stopping must not kill the process mid-cleanup. It is spent last.
+            shutdown(mut s, mut chrome, mut daemon)
+            std.sys.Signals.close(move w) catch {
+                std.sys.IoError { .. } => append_file(GUI_LOG_PATH, "signal watcher close failed; dispositions stay changed\n")
+            }
+        }
+        .None => {
+            append_file(GUI_LOG_PATH, "signals unavailable; SIGTERM will not shut down cleanly\n")
+            run_loop_untrapped(mut s, mut chrome, mut daemon)
+            shutdown(mut s, mut chrome, mut daemon)
+        }
+    }
+    0u8
+}
+
+/// One shutdown path for every way out: quit message, menu, Cmd+Q, or a signal. The bar
+/// is ordered out first, so no line of transcript is left over a video once the app stops.
+/// A meeting still open here is closed exactly as Stop closes it, so a quit keeps the record.
+priv fn shutdown(mut s: AppState, mut chrome: Chrome, mut daemon: Daemon) needs { MacHost, Audio, AsrLink, Recorder, Overlay, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    hide_bar(mut s, mut chrome)
+    close_recording(mut chrome.record, mut s)
+    Audio.stop()
+    // Flush this run's error lines and the exit line in one write; the startup line
+    // was written when it happened.
+    append_file(GUI_LOG_PATH, "${s.log}exit pid=${std.sys.Process.pid()}\n")
+    let _ = MacHost.set_status(STATUS_IDLE)
+    MacHost.teardown()
+    Overlay.teardown()
+    append_file(GUI_LOG_PATH, "status item teardown ok pid=${std.sys.Process.pid()}\n")
+    // The daemon is released last: the recording and the last segment's commit both had to
+    // happen while it was still reachable.
+    shutdown_daemon(daemon)
+    append_file(GUI_LOG_PATH, "asr daemon released port=${daemon.port} ours=${yes_no(daemon.launched.ours)}\n")
+}
+
+/// Order the subtitle bar out and forget its text, whatever the phase says. Called from
+/// the frame and again from shutdown, so a bar that was up cannot outlive the app's stop.
+priv fn hide_bar(mut s: AppState, mut c: Chrome) needs { Overlay } {
+    if !c.bar_shown { return }
+    Overlay.hide()
+    c.bar_shown = false
+    c.bar_text = ""
+}
+
+/// The panel loop with a quit-signal watcher: a pending signal ends the turn's work
+/// and breaks the loop through the same quit path a menu item takes.
+priv fn run_loop(mut s: AppState, mut chrome: Chrome, mut daemon: Daemon, w: std.sys.SignalWatcher) needs { MacHost, Audio, Asr, AsrLink, Drain, Recorder, Overlay, MenuHost, ui.WindowHost, std.sys.Signals, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process } {
+    let runner = ui.app.Runner.open<WinId, Msg>()
+    runner.set_quit_policy(ui.app.QuitPolicy.Explicit)
+    defer runner.close()
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let seg = Segment {}
+    // The status item needs AppKit's NSApplication, which the window host creates
+    // when the first window opens: start it once, after the first turn.
+    let status_started = false
+    while runner.next(mut s, describe_shell, draw_window, on_message) {
+        if !status_started {
+            status_started = true
+            let _ = MacHost.prepare_accessory()
+            let title = native_bytes(APP_NAME)
+            let _ = MacHost.start(title.view_of())
+            sync_status(mut s)
+            // 字幕条 is seeded from the preferences file, so the menu must paint that
+            // stored value from the first frame rather than a default of its own.
+            sync_menu(mut s, mut chrome)
+        }
+        // A signal that arrived during the turn is read without blocking; the loop
+        // already wakes every 100-250 ms, so no extra wake source is needed.
+        if take_signal(w) { s.quit = true }
+        drain_actions(mut s, mut chrome, mut runner)
+        if s.quit || MacHost.quit_requested() != 0u64 { break }
+        service_request(mut s, mut chrome, mut daemon, mut seg)
+        pump_frame(mut s, mut chrome, mut daemon, mut runner, mut seg, mut buffer)
+    }
+}
+
+/// The panel loop when no signal watcher could open.
+priv fn run_loop_untrapped(mut s: AppState, mut chrome: Chrome, mut daemon: Daemon) needs { MacHost, Audio, Asr, AsrLink, Drain, Recorder, Overlay, MenuHost, ui.WindowHost, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process } {
+    let runner = ui.app.Runner.open<WinId, Msg>()
+    runner.set_quit_policy(ui.app.QuitPolicy.Explicit)
+    defer runner.close()
+    let buffer: buf<f32> = std.buf.filled<f32>(DRAIN_CAP, 0.0)
+    let seg = Segment {}
+    let status_started = false
+    while runner.next(mut s, describe_shell, draw_window, on_message) {
+        if !status_started {
+            status_started = true
+            let _ = MacHost.prepare_accessory()
+            let title = native_bytes(APP_NAME)
+            let _ = MacHost.start(title.view_of())
+            sync_status(mut s)
+            sync_menu(mut s, mut chrome)
+        }
+        drain_actions(mut s, mut chrome, mut runner)
+        if s.quit || MacHost.quit_requested() != 0u64 { break }
+        service_request(mut s, mut chrome, mut daemon, mut seg)
+        pump_frame(mut s, mut chrome, mut daemon, mut runner, mut seg, mut buffer)
+    }
+}
+
+/// One frame's native work: audio into segments, segments into the panel, the bar and the
+/// menu, and a redraw only when something the panel shows actually moved.
+priv fn pump_frame(mut s: AppState, mut chrome: Chrome, mut daemon: Daemon, mut runner: ui.app.Runner<WinId, Msg>, mut seg: Segment, mut buffer: buf<f32>) needs { MacHost, Audio, Asr, AsrLink, Drain, Recorder, Overlay, MenuHost, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Process, std.sys.Env } {
+    let before_phase = s.phase
+    let before_blocks = s.blocks
+    let before_level = s.level
+    let before_text = s.transcript.display()
+    let before_secs = s.record_secs
+    let before_lines = s.record_lines
+    let before_active = s.record_active
+    let before_pending = asr_pending()
+    // The pump runs while a segment is still in flight too, even after Stop: its text is a
+    // line the user already said, and dropping it because the phase changed would lose it.
+    if s.phase == Phase.Listening || before_pending > 0u64 {
+        audio_frame(mut s, mut chrome, mut daemon, mut seg, mut buffer, read_frame())
+    }
+    // The badge is status for every phase, not only while the pump runs: a meeting that was
+    // just closed must read 录制 rather than stay 录制中.
+    sync_record_state(mut s, chrome)
+    sync_status(mut s)
+    sync_bar(mut s, mut chrome)
+    sync_menu(mut s, mut chrome)
+    // The privacy line is written when, and only when, the capture opt-in changed.
+    log_privacy(mut s, mut chrome)
+    let changed = s.phase != before_phase
+        || s.blocks != before_blocks
+        || s.level != before_level
+        || s.transcript.display() != before_text
+        || s.record_active != before_active
+        || s.record_secs != before_secs
+        || s.record_lines != before_lines
+        || asr_pending() != before_pending
+    if changed {
+        runner.invalidate_all()
+        runner.wake_now()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// `--selftest [seconds]` and `--selftest-file=<wav>` run headless and report; anything else
+/// runs the panel. An unknown flag or a bad value prints usage and exits 2.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Random } {
+    provide { MacHost } {
+        provide { Audio } {
+            provide { Asr } {
+                provide { Overlay } {
+                    provide { MenuHost } {
+                        provide { ui.WindowHost } {
+                            provide { Recorder } {
+                                provide { AsrLink.Live, Drain.Ring } {
+                                    let args = std.os.args()
+                                    let selftest = false
+                                    let seconds = SELFTEST_DEFAULT
+                                    let force_after = 0u64
+                                    // Off unless asked: a selftest must not put a window on
+                                    // screen, so the bar is an explicit opt-in.
+                                    let selftest_bar = false
+                                    let print_pref = false
+                                    let selftest_file = ""
+                                    let record_flag: Option<str> = .None
+                                    let i = 0u64
+                                    while i < args.len() {
+                                        let arg = args[i]
+                                        if arg.starts_with(RECORD_DIR_FLAG) {
+                                            record_flag = .Some(arg[RECORD_DIR_FLAG.len()..].clone())
+                                        } else if arg.starts_with(SELFTEST_FILE_PREFIX) {
+                                            let path = selftest_file_arg(arg)
+                                            match path {
+                                                .Some(p) => { selftest_file = p }
+                                                .None => {
+                                                    std.sys.Stdio.eprintln("cicada-blood: --selftest-file expects a .wav path, got \"${arg}\"")
+                                                    return 2u8
+                                                }
+                                            }
+                                        } else if arg == SELFTEST_FLAG {
+                                            selftest = true
+                                            if i + 1u64 < args.len() {
+                                                let next = args[i + 1u64]
+                                                if !next.starts_with("-") {
+                                                    seconds = parse_seconds(next)
+                                                    if seconds == 0u64 {
+                                                        std.sys.Stdio.eprintln("cicada-blood: --selftest expects 1..120 seconds, got \"${next}\"")
+                                                        return 2u8
+                                                    }
+                                                    i += 1u64
+                                                }
+                                            }
+                                        } else if arg.starts_with(SELFTEST_PREFIX) {
+                                            selftest = true
+                                            let tail = arg[SELFTEST_PREFIX.len()..]
+                                            seconds = parse_seconds(tail)
+                                            if seconds == 0u64 {
+                                                std.sys.Stdio.eprintln("cicada-blood: --selftest expects 1..120 seconds, got \"${tail}\"")
+                                                return 2u8
+                                            }
+                                        } else if arg == SELFTEST_BAR_FLAG {
+                                            selftest = true
+                                            selftest_bar = true
+                                        } else if arg == PRINT_PREF_FLAG {
+                                            print_pref = true
+                                        } else {
+                                            std.sys.Stdio.eprintln("cicada-blood: unknown argument \"${arg}\"")
+                                            std.sys.Stdio.eprintln("usage: CicadaBlood [--selftest [seconds]] [--selftest-file=<wav>]")
+                                            return 2u8
+                                        }
+                                        i += 1u64
+                                    }
+                                    let root = record_root(record_flag, std.sys.Env.var_non_empty(RECORD_DIR_ENV), std.sys.Env.var_non_empty("HOME"))
+                                    // A read-only entry for a second process to prove the
+                                    // preference file is real: prints it, creates nothing, puts
+                                    // no window on screen, and never writes.
+                                    if print_pref {
+                                        let (visible, why) = load_subtitle_visible(root)
+                                        if !why.is_empty() { std.sys.Stdio.eprintln(why) }
+                                        std.sys.Stdio.write_out(native_bytes("subtitle=${yes_no(visible)}\n").view_of()) catch {
+                                            std.sys.IoError { .. } => std.sys.Stdio.eprintln("cicada-blood: stdout unavailable")
+                                        }
+                                        return 0u8
+                                    }
+                                    // The file run needs no tap and no window, so it is checked
+                                    // before the selftest's tap path: a missing file is a bad
+                                    // argument, not a failed transcription.
+                                    if !selftest_file.is_empty() {
+                                        let exists = std.sys.Fs.exists(selftest_file) catch {
+                                            std.sys.IoError { .. } => false
+                                        }
+                                        if !exists {
+                                            std.sys.Stdio.eprintln("cicada-blood: --selftest-file: no such file \"${selftest_file}\"")
+                                            return 2u8
+                                        }
+                                        return run_selftest_file(selftest_file, root)
+                                    }
+                                    if selftest { return run_selftest(seconds, force_after, root, selftest_bar) }
+                                    run_gui(root)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parse a selftest duration, clamped to 1..120; 0 means "not a number".
+priv fn parse_seconds(text: str) -> u64 {
+    parse_range(text, SELFTEST_MIN, SELFTEST_MAX)
+}
+
+/// Parse a whole number clamped to `lo..hi`; 0 means "not a number", which every caller
+/// treats as a bad argument. An overflow is pinned to `hi` rather than rejected.
+priv fn parse_range(text: str, lo: u64, hi: u64) -> u64 {
+    let n = std.num.parse_u64(text.trim()) catch {
+        std.Malformed { .. } => 0u64
+        std.Overflow { .. } => hi
+    }
+    if n == 0u64 { return 0u64 }
+    std.num.clamp<u64>(n, lo, hi)
+}

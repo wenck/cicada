@@ -1,0 +1,22 @@
+# Build output: the dev binary, the app bundle, and a bare `blood build`'s ./app.
+build/
+app
+
+# Python bytecode from running the vendored daemon in place.
+__pycache__/
+*.pyc
+
+# Verification run artefacts. The scripts and the report are tracked; each run writes a
+# timestamped directory of logs, and those logs embed the absolute path of the checkout
+# that produced them, so they describe one machine rather than the code.
+verify/rev4/gate-*/
+verify/rev4/quiet-gate/
+verify/rev4/frozen/
+verify/rev4/frozen2/
+verify/rev4/loadgate/
+verify/rev4/gate-probe3/
+verify/rev4/gate-step3/
+verify/rev4/gate-step3b/
+verify/rev4/gate-libcheck/
+verify/rev4/selftest-clean/
+verify/rev4/selftest-dirty/

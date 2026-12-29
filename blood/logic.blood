@@ -1,0 +1,416 @@
+/// Pure state and formatting rules for Cicada Blood: no services, no needs, no I/O.
+/// main.blood drives these functions from the host/audio/speech services.
+namespace app
+
+/// What the menu-bar app is doing right now.
+@derive(Copy, Eq, Show)
+pub enum Phase { Idle, Listening, Error }
+
+/// A menu or hot-key request, as the native host reports it.
+@derive(Copy, Eq, Show)
+pub enum Action { None, OpenPanel, Start, Stop, Quit }
+
+/// A pending request for the audio/speech layer.
+@derive(Copy, Eq, Show)
+pub enum Request { None, Start, Stop }
+
+pub const APP_NAME: str = "知了"
+pub const MAX_TRANSCRIPT: u64 = 4000
+pub const MAX_LOG: u64 = 8000
+
+/// A segment closes after this much silence, or at SEGMENT_CAP_MS once it has signal.
+pub const SEGMENT_PAUSE_MS: u64 = 700
+/// A closed segment is transcribed as ONE HTTP request to the local ASR daemon, so
+/// this cap bounds two things at once: the audio length of that request, and how long
+/// the user waits before any text can appear. At 45 s a single request carried a
+/// three-quarter-minute clip and the first words could be a long wait away; 20 s keeps
+/// both the request and the perceived latency short while still holding several
+/// sentences per segment.
+pub const SEGMENT_CAP_MS: u64 = 20_000
+
+/// A level at or below this counts as silence for the segmentation pause test.
+pub const RMS_FLOOR: f64 = 0.01
+
+/// Committed text only. rev 4 transcribes a closed segment in one request, so there is
+/// no in-flight hypothesis: text exists only after a segment closes, and it is committed
+/// whole. An empty result commits nothing, so a silent request can never re-print the
+/// previous line.
+pub struct Transcript {
+    pub committed: str = ""
+}
+
+/// Commit a final result. An empty `text` commits nothing: a request that returned no
+/// words must not fall back to older text, which would duplicate the previous line.
+/// Committed pieces are separated by one newline, and the oldest bytes are dropped so
+/// `committed` never exceeds MAX_TRANSCRIPT.
+pub fn Transcript.finish(mut t: Transcript, text: str) {
+    if !text.is_empty() {
+        if !t.committed.is_empty() { t.committed.push("\n") }
+        t.committed.push(text)
+    }
+    trim_front_bytes(mut t.committed, MAX_TRANSCRIPT)
+}
+
+/// What the panel shows. Kept as a function so the draw path and the selftest read the
+/// transcript the same way, whatever the field layout becomes.
+pub fn Transcript.display(t: Transcript) -> str {
+    t.committed.clone()
+}
+
+pub fn Transcript.clear(mut t: Transcript) {
+    t.committed = ""
+}
+
+/// Everything the UI reads in one frame, updated from host/audio/speech polls.
+pub struct AppState {
+    pub phase: Phase = Phase.Idle
+    pub panel_visible: bool = true
+    pub locale: str = "zh-CN"
+    pub rms: f64 = 0.0
+    pub level: f64 = 0.0
+    pub samples: u64 = 0
+    pub blocks: u64 = 0
+    pub rate: f64 = 48000.0
+    pub transcript: Transcript = Transcript {}
+    pub error: str = ""
+    pub listening: bool = false
+    pub request: Request = Request.None
+    pub status_sent: u64 = 99
+    pub quit: bool = false
+    pub log: str = ""
+    /// Hidden by default: the bar is a 1400x96 always-on-top window, so a fresh run
+    /// must cover nothing until the user turns 字幕条 on from the menu. The menu is
+    /// the only way in, and the choice persists across launches (main.blood owns that
+    /// preferences file and seeds this field from it at startup). This field is just
+    /// the in-memory value for the current run.
+    pub subtitle_visible: bool = false
+    /// 共享屏幕时让对方看到; off by default so a screen share never shows meeting text.
+    pub capture_visible: bool = false
+    /// How many segment boundaries have closed.
+    pub segments: u64 = 0
+    /// When the current segment opened, in ms.
+    pub segment_started_ms: u64 = 0
+    /// When the last transcript text arrived, in ms.
+    pub last_text_ms: u64 = 0
+    /// A meeting recording is open right now.
+    pub record_active: bool = false
+    /// Its length so far, whole seconds.
+    pub record_secs: u64 = 0
+    /// The meeting's committed line count.
+    pub record_lines: u64 = 0
+    /// The meeting's folder on disk, empty when none.
+    pub record_folder: str = ""
+    /// The privacy line last written to the log, so it is logged once per change.
+    pub privacy_sent: u64 = 99
+}
+
+/// Decode the native host's action code (see CICADA_ACTION_* in native/mac_host.m).
+pub fn Action.from_code(code: u64) -> Action {
+    match code {
+        1 => .OpenPanel,
+        2 => .Start,
+        3 => .Stop,
+        4 => .Quit,
+        _ => .None,
+    }
+}
+
+pub fn Phase.label(p: Phase) -> str {
+    match p {
+        .Idle => "空闲",
+        .Listening => "正在听",
+        .Error => "错误",
+    }
+}
+
+/// Meter value in 0..1 for a linear RMS reading. sqrt lifts quiet speech into
+/// the visible part of the bar; 1.6 reaches full scale at an RMS of about 0.39.
+/// NaN, negatives and huge values are folded into 0..1 so the bar never leaves it.
+pub fn level_from_rms(rms: f64) -> f64 {
+    if std.f64.is_nan(rms) || rms <= 0.0 { return 0.0 }
+    let v = rms.sqrt() * 1.6
+    if v > 1.0 { 1.0 } else { v }
+}
+
+/// Three fixed decimals, computed from an integer so output is identical on
+/// every run: "0.000", "0.012", "1.000". NaN and negatives print "0.000";
+/// readings are clamped to 1000000.000 so the string stays short.
+pub fn format_level(rms: f64) -> str {
+    let out = ""
+    if std.f64.is_nan(rms) || rms <= 0.0 {
+        out.push("0.000")
+        return out
+    }
+    let bounded = if rms > 1000000.0 { 1000000.0 } else { rms }
+    let milli = (bounded * 1000.0 + 0.5).to_u64()
+    let whole = milli / 1000
+    let frac = milli % 1000
+    out.push_u64(whole)
+    out.push(".")
+    if frac < 10 {
+        out.push("00")
+    } else if frac < 100 {
+        out.push("0")
+    }
+    out.push_u64(frac)
+    out
+}
+
+/// Start a meeting at `now_ms`. This is the one place that establishes the segment's
+/// clock: `segment_started_ms` and `last_text_ms` begin at the meeting's start, and the
+/// signal gate begins closed. Establishing the clock here, rather than waiting for the
+/// first session, is what makes the SEGMENT_CAP_MS arm reachable on the very first
+/// segment: `segment_ms` returns 0 while the clock is 0, so a clock left at 0 meant a
+/// talker with no 700 ms pause was never segmented and never submitted a request.
+///
+/// Resetting rather than clearing also closes the cross-meeting leak: the clocks belong
+/// to the new meeting, not to whatever segment was open when the last one ended. Left
+/// stale, the first frame sees an age past the cap and closes an empty segment,
+/// submitting a request with no audio in it.
+pub fn begin_listening(mut s: AppState, now_ms: u64) {
+    s.phase = Phase.Listening
+    s.error = ""
+    s.transcript.clear()
+    s.rms = 0.0
+    s.level = 0.0
+    s.samples = 0
+    s.blocks = 0
+    s.segment_started_ms = now_ms
+    s.last_text_ms = now_ms
+    s.listening = true
+    s.request = Request.Start
+}
+
+/// Leave the listening phase and arm an audio stop. Safe to call from any phase:
+/// stopping from Error is how the user clears a failure, so the error goes with it.
+pub fn stop_listening(mut s: AppState) {
+    s.phase = Phase.Idle
+    s.listening = false
+    s.request = Request.Stop
+    s.rms = 0.0
+    s.level = 0.0
+    s.error = ""
+}
+
+pub fn fail_listening(mut s: AppState, message: str) {
+    s.phase = Phase.Error
+    s.error = message.clone()
+    s.listening = false
+    s.request = Request.None
+    s.level = 0.0
+}
+
+/// Apply one host action. Returns true only for Quit, which ends the run loop.
+/// `now_ms` is the frame's clock: Start establishes the segment clock with it, so the
+/// SEGMENT_CAP_MS arm is live from the first frame of the meeting.
+pub fn apply_action(mut s: AppState, action: Action, now_ms: u64) -> bool {
+    match action {
+        .OpenPanel => {
+            s.panel_visible = true
+            false
+        }
+        .Start => {
+            if s.phase != Phase.Listening { begin_listening(mut s, now_ms) }
+            false
+        }
+        .Stop => {
+            if s.phase != Phase.Idle { stop_listening(mut s) }
+            false
+        }
+        .Quit => {
+            s.quit = true
+            true
+        }
+        .None => false,
+    }
+}
+
+/// Fold one audio poll into the state: the meter rises instantly and falls by
+/// 30% per tick, so it follows speech without flickering between frames.
+pub fn apply_tick(mut s: AppState, rms: f64, samples: u64, blocks: u64, rate: f64) {
+    let clamped = if std.f64.is_nan(rms) || rms < 0.0 {
+        0.0
+    } else if rms > 1000000.0 {
+        1000000.0
+    } else {
+        rms
+    }
+    s.rms = clamped
+    let target = level_from_rms(clamped)
+    let decayed = s.level * 0.7
+    let next = if target > decayed { target } else { decayed }
+    s.level = if next > 1.0 { 1.0 } else if next < 0.0 { 0.0 } else { next }
+    s.samples = samples
+    s.blocks = blocks
+    if rate > 0.0 { s.rate = rate }
+}
+
+/// Commit one transcribed segment. An empty `text` commits nothing, so a silent
+/// segment's 200 {"text":""} cannot re-print the previous line.
+pub fn push_transcript(mut s: AppState, text: str) {
+    s.transcript.finish(text)
+}
+
+/// Append one diagnostic line, keeping only the newest MAX_LOG bytes.
+pub fn append_log(mut s: AppState, line: str) {
+    s.log.push(line)
+    s.log.push("\n")
+    trim_front_bytes(mut s.log, MAX_LOG)
+}
+
+// ---------------------------------------------------------------------------
+// Restart, segmentation and privacy decisions
+// ---------------------------------------------------------------------------
+
+/// True when the current audio segment should be closed and sent for transcription.
+/// The gate is SIGNAL, not text: a segment closes only if it captured any block above
+/// RMS_FLOOR.
+///
+/// Why signal and not text. rev 4 transcribes a whole closed segment at a time with a
+/// local ASR daemon, so no text exists until AFTER the segment closes. A text gate
+/// would therefore never open, and no segment would ever close. The old text gate was
+/// correct for a streaming recognizer, which produced partial words inside the open
+/// segment; it is impossible for segment-based transcription. Do not "fix" this back.
+///
+/// What the gate guarantees. Both close paths require signal, including the cap: a
+/// silent room never submits a request and never logs a boundary, and an hour of
+/// silence cannot accumulate one capped request per 20 s. The user-visible outcome
+/// matches the old text gate, which silence could not open either.
+///
+/// Given signal, the segment closes on a pause of at least SEGMENT_PAUSE_MS with the
+/// level below RMS_FLOOR, or once it reaches SEGMENT_CAP_MS. The cap closes a segment
+/// that has signal regardless of its level or how short the pause is, so a continuous
+/// talker still segments; it never closes one without signal. NaN rms counts as quiet,
+/// so a broken meter cannot pin a segment open.
+pub fn segment_closed(has_signal: bool, silence_ms: u64, segment_ms: u64, rms: f64) -> bool {
+    if !has_signal { return false }
+    if segment_ms >= SEGMENT_CAP_MS { return true }
+    let quiet = std.f64.is_nan(rms) || rms <= RMS_FLOOR
+    quiet && silence_ms >= SEGMENT_PAUSE_MS
+}
+
+/// Bytes of audio a Stop would throw away, in mono float32 frames of 4 bytes each, the
+/// format the capture ring holds (native/audio.m requires packed float32). Zero when
+/// there is nothing to lose: no signal in the open segment, or no time elapsed. A
+/// nonzero result is audio the user spoke that no request ever transcribed.
+///
+/// Stop is the one boundary the user cannot wait out. The segment is closed by the tap
+/// stopping, not by a pause or the cap, so there is no pause to wait for and no point
+/// submitting the request: the app is already idle. The honest response is to say so in
+/// the log, with a real number, instead of dropping the audio silently.
+pub fn stop_discards_open_segment(has_signal: bool, segment_ms: u64, rate: f64) -> u64 {
+    if !has_signal || segment_ms == 0 { return 0 }
+    if std.f64.is_nan(rate) || rate <= 0.0 { return 0 }
+    let frames = rate * segment_ms.to_f64() / 1000.0
+    if frames <= 0.0 { return 0 }
+    frames.to_u64() * 4
+}
+
+/// The panel's recording clock: "00:00", "03:12", "75:03". Minutes are unbounded
+/// and zero-padded to two digits, seconds always two digits, and there is no hours
+/// field, so an hour-long meeting reads "60:00" rather than "1:00:00".
+pub fn format_clock(secs: u64) -> str {
+    let out = ""
+    let minutes = secs / 60
+    let seconds = secs % 60
+    if minutes < 10 {
+        out.push("0")
+    }
+    out.push_u64(minutes)
+    out.push(":")
+    if seconds < 10 {
+        out.push("0")
+    }
+    out.push_u64(seconds)
+    out
+}
+
+/// The panel's recording badge, which carries the line count so the meeting's size
+/// is visible without a tooltip: "● 录制中 03:12 · 12 行" while recording, and
+/// "录制 03:12 · 12 行" once stopped.
+pub fn record_badge(active: bool, secs: u64, lines: u64) -> str {
+    let out = if active { "● 录制中 " } else { "录制 " }
+    out.push(format_clock(secs))
+    out.push(" · ")
+    out.push_u64(lines)
+    out.push(" 行")
+    out
+}
+
+/// The windows hide from screen capture unless the user opted in.
+pub fn screen_share_private(s: AppState) -> bool {
+    !s.capture_visible
+}
+
+/// Flip 共享屏幕时让对方看到 (both windows follow it).
+pub fn toggle_capture(mut s: AppState) {
+    s.capture_visible = !s.capture_visible
+}
+
+/// Flip the subtitle bar.
+pub fn toggle_subtitle(mut s: AppState) {
+    s.subtitle_visible = !s.subtitle_visible
+}
+
+/// One line for the selftest and the GUI log:
+/// "privacy panel=hidden subtitle=hidden captures=off" (or shown/on).
+/// Each window word answers "would this appear in a screen share right now", so a
+/// window is `shown` only when it is on screen AND captures are allowed. The bar
+/// only exists while listening (main.blood's bar_should_show), so it is never
+/// `shown` from Idle even with its toggle on. `captures=` names the switch
+/// responsible, so `hidden` with `captures=on` means the window is simply not up.
+pub fn privacy_line(s: AppState) -> str {
+    let private = screen_share_private(s)
+    let out = "privacy panel="
+    let panel_shown = s.panel_visible && !private
+    out.push(if panel_shown { "shown" } else { "hidden" })
+    out.push(" subtitle=")
+    let bar_up = s.phase == Phase.Listening
+    let subtitle_shown = s.subtitle_visible && !private && bar_up
+    out.push(if subtitle_shown { "shown" } else { "hidden" })
+    out.push(" captures=")
+    out.push(if private { "off" } else { "on" })
+    out
+}
+
+/// A segmentation boundary closed: count it and open a new segment.
+/// The pause clock restarts too, or the same stretch of silence that closed one
+/// segment would immediately close the next one, once per poll.
+pub fn note_segment(mut s: AppState, now_ms: u64) {
+    s.segments += 1
+    s.segment_started_ms = now_ms
+    s.last_text_ms = now_ms
+}
+
+/// Milliseconds since the last audio that counted as signal, for the pause test. The
+/// pause is measured from speech, not from the segment's start, or the pause arm would
+/// mean "the segment is at least 700 ms old and this instant happens to be quiet".
+/// Zero before the first session opens, so an idle app never looks like it has
+/// been silent for the whole uptime.
+pub fn silence_ms(s: AppState, now_ms: u64) -> u64 {
+    if s.last_text_ms == 0 || now_ms < s.last_text_ms { return 0 }
+    now_ms - s.last_text_ms
+}
+
+/// Milliseconds since the current segment opened. Zero before one has opened.
+pub fn segment_ms(s: AppState, now_ms: u64) -> u64 {
+    if s.segment_started_ms == 0 || now_ms < s.segment_started_ms { return 0 }
+    now_ms - s.segment_started_ms
+}
+
+/// Keep at most `max` bytes, cutting from the front at a character boundary.
+/// A cut that lands inside a scalar advances to the next boundary so the
+/// result never exceeds `max` and never splits UTF-8.
+priv fn trim_front_bytes(mut s: str, max: u64) {
+    if s.len() <= max { return }
+    let start = s.len() - max
+    let cut = next_boundary(s, start)
+    let tail = s[cut..].clone()
+    s = tail
+}
+
+priv fn next_boundary(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && !s.is_char_boundary(i) { i += 1 }
+    i
+}

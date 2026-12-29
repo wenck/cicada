@@ -1,0 +1,439 @@
+/// Rich-text export for a finished transcript: a real OOXML `.docx` (a ZIP of four
+/// parts, written here with STORE and no compression) and a styled standalone `.html`.
+/// Everything above `write_export` is pure, so the document model, the XML escaping and
+/// the ZIP framing are unit-tested without touching the disk.
+///
+/// The part layout, the `w:document`/`w:styles` shape and the XML escaping follow the
+/// Blood-Office DOCX writer (MIT, Copyright (c) 2026 Saboor Sarem); its ZIP came from a
+/// `pkg/zip` dependency this package does not have, so the ZIP writer below is ours.
+namespace app
+
+/// Where exports go when CICADA_EXPORT_DIR is unset, relative to $HOME.
+pub const EXPORT_DIR_DEFAULT: str = "Documents/知了"
+/// Overrides EXPORT_DIR_DEFAULT for tests and for a user who wants another folder.
+pub const EXPORT_ENV: str = "CICADA_EXPORT_DIR"
+
+/// One transcript line, already split.
+pub struct Line {
+    pub text: str = ""
+}
+
+/// A whole document: a title plus the lines.
+pub struct Document {
+    pub title: str = ""
+    pub lines: Vec<Line> = []
+}
+
+/// The byte counts a write actually produced, and where they went.
+pub struct Written {
+    pub docx: str = ""
+    pub html: str = ""
+    pub docx_bytes: u64 = 0
+    pub html_bytes: u64 = 0
+}
+
+// ---------------------------------------------------------------------------
+// Document model
+// ---------------------------------------------------------------------------
+
+/// Build a document from transcript text: the first non-empty line becomes the title
+/// when `title` is empty, and every remaining non-empty line becomes a Line. Trailing
+/// whitespace is trimmed and empty lines are dropped, so the document has one paragraph
+/// per spoken line rather than one per blank line.
+pub fn Document.from_transcript(title: str, text: str) -> Document {
+    let d = Document {}
+    d.title = title.trim().clone()
+    for raw in text.lines() {
+        let line = raw.trim_end()
+        if line.is_empty() { continue }
+        if d.title.is_empty() {
+            d.title = line.trim().clone()
+        } else {
+            d.lines.push(Line { text: line.clone() })
+        }
+    }
+    d
+}
+
+/// True when there is nothing worth exporting: no title and no lines.
+pub fn Document.is_empty(d: Document) -> bool {
+    d.title.trim().is_empty() && d.lines.len() == 0
+}
+
+/// The file stem `知了-YYYYMMDD-HHMMSS` for a wall-clock second count, in UTC so the
+/// answer is deterministic for a given input and independent of the machine's zone.
+pub fn export_stem(now_s: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns: now_s.saturating_mul(1_000_000_000i64) })
+    "知了-${std.time.format_civil(dt, "%Y%m%d-%H%M%S")}"
+}
+
+/// The directory to write into: CICADA_EXPORT_DIR when set and non-empty, else
+/// `$HOME/Documents/知了`. Pure, so a test can pin both branches.
+pub fn export_dir(env: Option<str>, home: str) -> str {
+    let override = match env {
+        .Some(v) => v.trim().clone()
+        .None => ""
+    }
+    if !override.is_empty() { return override }
+    std.path.join(home.trim(), EXPORT_DIR_DEFAULT)
+}
+
+pub fn docx_path(dir: str, stem: str) -> str {
+    std.path.join(dir.trim(), "${file_stem(stem)}.docx")
+}
+
+pub fn html_path(dir: str, stem: str) -> str {
+    std.path.join(dir.trim(), "${file_stem(stem)}.html")
+}
+
+/// The stem as a single safe path component. A generated stem never needs this, but a
+/// stem carrying `/` or `..` must not be able to steer a write out of `dir`, so such a
+/// stem is reduced to `-` rather than joined. A stem that reduces to nothing becomes
+/// `知了-untitled` so the file still has a name.
+fn file_stem(stem: str) -> str {
+    let out = ""
+    let previous_dash = false
+    for c in stem.chars() {
+        if c == 0x2Fu32 || c == 0x5Cu32 || c == 0x3Au32 || c == 0x0u32 {
+            if !previous_dash { out.push("-") }
+            previous_dash = true
+        } else {
+            out.push_char(c)
+            previous_dash = false
+        }
+    }
+    let trimmed = out.trim_matches("-").trim().clone()
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.starts_with(".") {
+        return "知了-untitled"
+    }
+    trimmed
+}
+
+// ---------------------------------------------------------------------------
+// XML escaping
+// ---------------------------------------------------------------------------
+
+/// Drop the characters XML 1.0 forbids: C0 controls except tab, LF and CR, plus DEL, and
+/// the Unicode noncharacters (U+FDD0..U+FDEF and the last two code points of every plane).
+/// A `.docx` holding any of them is rejected outright by Word and by strict parsers, so a
+/// transcript that happens to contain one must still produce a readable document.
+fn xml_clean(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 0x9u32 || c == 0xAu32 || c == 0xDu32 {
+            out.push_char(c)
+        } else if c >= 0x20u32 && c != 0x7Fu32
+                  && c != 0xFFFEu32 && c != 0xFFFFu32
+                  && !(c >= 0xFDD0u32 && c <= 0xFDEFu32)
+                  && (c & 0xFFFEu32) != 0xFFFEu32 {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// Escape text for XML element content and attribute values. `&` is escaped first, so
+/// an input like `&lt;` becomes `&amp;lt;` and never a live entity.
+pub fn xml_escape(s: str) -> str {
+    let out = ""
+    for c in xml_clean(s).chars() {
+        if c == 38u32 { out.push("&amp;") }
+        else if c == 60u32 { out.push("&lt;") }
+        else if c == 62u32 { out.push("&gt;") }
+        else if c == 34u32 { out.push("&quot;") }
+        else if c == 39u32 { out.push("&apos;") }
+        else { out.push_char(c) }
+    }
+    out
+}
+
+/// Escape text for HTML element content and double-quoted attribute values. `&` is
+/// escaped first for the same reason as in XML.
+pub fn html_escape(s: str) -> str {
+    let out = ""
+    for c in xml_clean(s).chars() {
+        if c == 38u32 { out.push("&amp;") }
+        else if c == 60u32 { out.push("&lt;") }
+        else if c == 62u32 { out.push("&gt;") }
+        else if c == 34u32 { out.push("&quot;") }
+        else if c == 39u32 { out.push("&#39;") }
+        else { out.push_char(c) }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// DOCX parts
+// ---------------------------------------------------------------------------
+
+const XML_DECL: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+const W_NS: str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+
+fn content_types_xml() -> str {
+    "${XML_DECL}<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/></Types>"
+}
+
+fn root_rels_xml() -> str {
+    "${XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>"
+}
+
+/// The document's own relationships. This is the link that makes `word/styles.xml` part of
+/// the document: a reader resolves `<w:pStyle w:val="Title"/>` through it, so without this
+/// part the styles sheet is present but never loaded and the Title style never applies.
+fn document_rels_xml() -> str {
+    "${XML_DECL}<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/></Relationships>"
+}
+
+/// A Title style at 28 half-points in cicada red, and a Normal style at 22 half-points
+/// in a CJK-friendly stack: Helvetica Neue for Latin, PingFang SC for Chinese.
+fn styles_xml() -> str {
+    "${XML_DECL}<w:styles xmlns:w=\"${W_NS}\"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii=\"Helvetica Neue\" w:hAnsi=\"Helvetica Neue\" w:eastAsia=\"PingFang SC\"/><w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:after=\"160\" w:line=\"300\" w:lineRule=\"auto\"/></w:pPr></w:pPrDefault></w:docDefaults><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/><w:rPr><w:rFonts w:ascii=\"Helvetica Neue\" w:hAnsi=\"Helvetica Neue\" w:eastAsia=\"PingFang SC\"/><w:sz w:val=\"22\"/><w:szCs w:val=\"22\"/></w:rPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Title\"><w:name w:val=\"Title\"/><w:basedOn w:val=\"Normal\"/><w:pPr><w:spacing w:before=\"240\" w:after=\"320\"/></w:pPr><w:rPr><w:b/><w:color w:val=\"B01E2E\"/><w:sz w:val=\"28\"/><w:szCs w:val=\"28\"/></w:rPr></w:style></w:styles>"
+}
+
+fn title_para_xml(title: str) -> str {
+    "<w:p><w:pPr><w:pStyle w:val=\"Title\"/></w:pPr><w:r><w:rPr><w:b/><w:sz w:val=\"28\"/><w:szCs w:val=\"28\"/></w:rPr><w:t xml:space=\"preserve\">${xml_escape(title)}</w:t></w:r></w:p>"
+}
+
+fn line_para_xml(text: str) -> str {
+    "<w:p><w:r><w:t xml:space=\"preserve\">${xml_escape(text)}</w:t></w:r></w:p>"
+}
+
+/// A4 portrait, 2 cm margins, in twentieths of a point.
+fn sect_pr_xml() -> str {
+    "<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/><w:pgMar w:top=\"1134\" w:right=\"1134\" w:bottom=\"1134\" w:left=\"1134\" w:header=\"709\" w:footer=\"709\" w:gutter=\"0\"/></w:sectPr>"
+}
+
+fn document_xml(d: Document) -> str {
+    let body = ""
+    if !d.title.trim().is_empty() { body.push(title_para_xml(d.title)) }
+    for line in d.lines {
+        body.push(line_para_xml(line.text))
+    }
+    "${XML_DECL}<w:document xmlns:w=\"${W_NS}\"><w:body>${body}${sect_pr_xml()}</w:body></w:document>"
+}
+
+/// The parts, in order, as (name, bytes). Names are ASCII and carry no leading slash and
+/// no `..`, so the archive can only hold these entries. `word/_rels/document.xml.rels` is
+/// what makes `word/styles.xml` actually load: without it a reader never associates the
+/// styles part with the document, and `<w:pStyle w:val="Title"/>` is a dangling reference.
+pub fn docx_parts(d: Document) -> Vec<(str, Vec<u8>)> {
+    let parts: Vec<(str, Vec<u8>)> = []
+    parts.push(("[Content_Types].xml", std.bytes.of_str(content_types_xml())))
+    parts.push(("_rels/.rels", std.bytes.of_str(root_rels_xml())))
+    parts.push(("word/document.xml", std.bytes.of_str(document_xml(d))))
+    parts.push(("word/styles.xml", std.bytes.of_str(styles_xml())))
+    parts.push(("word/_rels/document.xml.rels", std.bytes.of_str(document_rels_xml())))
+    parts
+}
+
+// ---------------------------------------------------------------------------
+// ZIP (store only)
+// ---------------------------------------------------------------------------
+
+fn push_u16(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u16_le(v.to_u16())
+}
+
+fn push_u32(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u32_le(v.to_u32())
+}
+
+/// A complete ZIP byte stream with every entry STORE'd (method 0): local header, data,
+/// then one central directory entry each, then the end record. The fixed DOS timestamp
+/// (1980-01-01 00:00) keeps the bytes identical for identical input.
+pub fn docx_bytes(d: Document) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let central = std.bytes.Bytes.with_capacity(1024)
+    let count: u64 = 0
+    for (name, data) in docx_parts(d) {
+        let offset = out.len()
+        let crc = std.hash.crc32(data.view_of())
+        push_u32(mut out, 0x04034b50u64)          // local file header
+        push_u16(mut out, 20u64)                  // version needed
+        push_u16(mut out, 0u64)                   // flags
+        push_u16(mut out, 0u64)                   // method: store
+        push_u16(mut out, 0u64)                   // mod time
+        push_u16(mut out, 0x21u64)                // mod date: 1980-01-01
+        push_u32(mut out, crc.to_u64())
+        push_u32(mut out, data.len())
+        push_u32(mut out, data.len())
+        push_u16(mut out, name.len())
+        push_u16(mut out, 0u64)                   // extra length
+        out.push_str(name)
+        out.push_bytes(data.view_of())
+
+        push_u32(mut central, 0x02014b50u64)      // central directory header
+        push_u16(mut central, 20u64)              // version made by
+        push_u16(mut central, 20u64)              // version needed
+        push_u16(mut central, 0u64)
+        push_u16(mut central, 0u64)
+        push_u16(mut central, 0u64)
+        push_u16(mut central, 0x21u64)
+        push_u32(mut central, crc.to_u64())
+        push_u32(mut central, data.len())
+        push_u32(mut central, data.len())
+        push_u16(mut central, name.len())
+        push_u16(mut central, 0u64)               // extra length
+        push_u16(mut central, 0u64)               // comment length
+        push_u16(mut central, 0u64)               // disk number
+        push_u16(mut central, 0u64)               // internal attributes
+        push_u32(mut central, 0u64)               // external attributes
+        push_u32(mut central, offset)
+        central.push_str(name)
+        count += 1
+    }
+    let cd_offset = out.len()
+    out.push_bytes(central.view_of())
+    push_u32(mut out, 0x06054b50u64)              // end of central directory
+    push_u16(mut out, 0u64)                       // this disk
+    push_u16(mut out, 0u64)                       // disk with the directory
+    push_u16(mut out, count)
+    push_u16(mut out, count)
+    push_u32(mut out, central.len())
+    push_u32(mut out, cd_offset)
+    push_u16(mut out, 0u64)                       // comment length
+    out.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// HTML
+// ---------------------------------------------------------------------------
+
+/// A styled standalone HTML document: system font stack with PingFang SC, a 46rem
+/// measure, generous line height, a muted red title, and one paragraph per line.
+pub fn html_document(d: Document) -> str {
+    let body = ""
+    if !d.title.trim().is_empty() {
+        body.push("<h1>${html_escape(d.title)}</h1>\n")
+    }
+    for line in d.lines {
+        body.push("<p>${html_escape(line.text)}</p>\n")
+    }
+    "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>${html_escape(d.title)}</title>\n<style>\n:root { color-scheme: light dark; }\nbody { max-width: 46rem; margin: 3rem auto; padding: 0 1.5rem;\n  font-family: -apple-system, BlinkMacSystemFont, \"Helvetica Neue\", \"PingFang SC\", \"Hiragino Sans GB\", sans-serif;\n  font-size: 1.0625rem; line-height: 1.85; color: #1e1e28; background: #fbfbfd; }\nh1 { font-size: 1.75rem; line-height: 1.35; color: #b01e2e; font-weight: 650;\n  letter-spacing: 0.01em; margin: 0 0 2rem; }\np { margin: 0 0 1.1rem; }\n@media (prefers-color-scheme: dark) { body { color: #e8e8ef; background: #17171c; } h1 { color: #f2748a; } }\n</style>\n</head>\n<body>\n${body}</body>\n</html>\n"
+}
+
+// ---------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------
+
+/// The outcome of one export attempt. `Nothing` (an empty transcript) and `Failed` (a
+/// real filesystem error) are deliberately different: the first is not a failure and the
+/// second must never be reported as one. `Failed.line` is ready to print and carries the
+/// error kind and the exact path that failed.
+@derive(Eq, Show)
+pub enum Outcome {
+    Nothing
+    Done { line: str }
+    Failed { line: str, reason: str }
+}
+
+/// A file that failed to be written: which path, and the error kind in words.
+pub struct Failure {
+    pub path: str = ""
+    pub reason: str = ""
+}
+
+/// A ready-to-print one-line failure report naming the directory and the cause:
+/// `export FAIL dir=… reason=Permission denied path=…/知了-….docx`.
+pub fn failure_line(dir: str, f: Failure) -> str {
+    "export FAIL dir=${dir} reason=${f.reason} path=${f.path}"
+}
+
+/// The bridge for a caller that catches the `IoError` itself: turn it into the `Failed`
+/// outcome, keeping the error kind in words and the exact path that failed. Nothing about
+/// the cause is discarded, so a full disk and a permission error stay distinguishable.
+pub fn outcome_of(dir: str, e: std.sys.IoError) -> Outcome {
+    let why = e.kind.message()
+    .Failed { line: failure_line(dir, Failure { path: e.path.clone(), reason: why.clone() }), reason: why }
+}
+
+/// Run one export and answer the three outcomes above. The export directory is
+/// `CICADA_EXPORT_DIR` when set and non-empty, else `$HOME/Documents/知了`; with neither
+/// set there is no directory to write into and that is a failure, not a relative path in
+/// the current directory.
+pub fn export_to(d: Document, env: Option<str>, home: Option<str>, stem: str) -> Outcome needs { std.sys.Fs } {
+    if Document.is_empty(d) { return .Nothing }
+    let home_text = match home {
+        .Some(h) => h.clone()
+        .None => ""
+    }
+    let env_empty = match env {
+        .Some(e) => e.trim().is_empty()
+        .None => true
+    }
+    if home_text.trim().is_empty() && env_empty {
+        let why = "neither CICADA_EXPORT_DIR nor HOME is set, so there is no export directory"
+        return .Failed { line: failure_line("", Failure { path: "", reason: why.clone() }), reason: why }
+    }
+    let dir = export_dir(env, home_text)
+    let written = write_export(d, dir, stem) catch {
+        std.sys.IoError { kind, path } => return outcome_of(dir, std.sys.IoError { kind: kind, path: path })
+    }
+    .Done { line: export_line(written) }
+}
+
+/// Write both files into `dir`, creating it with make_dir_all, and report the byte
+/// counts actually written. The pair is all-or-nothing: both are written to temporary
+/// names in `dir` and only renamed into place once both writes succeeded, so a failure on
+/// the second file leaves neither behind. A failed create or write propagates its IoError
+/// with its kind and path, so the caller can log the cause and exit nonzero; nothing is
+/// reported as written that the filesystem did not accept.
+pub fn write_export(d: Document, dir: str, stem: str) -> Written needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let docx = docx_path(dir, stem)
+    let html = html_path(dir, stem)
+    let docx_temp = "${docx}.part"
+    let html_temp = "${html}.part"
+    let docx_data = docx_bytes(d)
+    let html_data = std.bytes.of_str(html_document(d))
+    std.sys.Fs.write(docx_temp, docx_data) catch {
+        std.sys.IoError { kind, path } => {
+            let _ = remove_quiet(docx_temp, html_temp)
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+    }
+    std.sys.Fs.write(html_temp, html_data) catch {
+        std.sys.IoError { kind, path } => {
+            let _ = remove_quiet(docx_temp, html_temp)
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+    }
+    std.sys.Fs.rename(docx_temp, docx) catch {
+        std.sys.IoError { kind, path } => {
+            let _ = remove_quiet(docx_temp, html_temp)
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+    }
+    std.sys.Fs.rename(html_temp, html) catch {
+        std.sys.IoError { kind, path } => {
+            let _ = remove_quiet(html_temp, docx)
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+    }
+    Written { docx: docx, html: html, docx_bytes: docx_data.len(), html_bytes: html_data.len() }
+}
+
+/// Best-effort cleanup of the names a failed export may have left. The original error is
+/// what the caller reports, so a cleanup failure must not replace it; it is answered
+/// instead of swallowed, so the caller can decide whether to mention it.
+fn remove_quiet(first: str, second: str) -> (bool, bool) needs { std.sys.Fs } {
+    let first_gone = try {
+        std.sys.Fs.remove(first)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let second_gone = try {
+        std.sys.Fs.remove(second)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    (first_gone, second_gone)
+}
+
+/// One line for the log and the selftest: the two paths and both byte counts. The stem is
+/// UTC, so the line says so rather than leaving the reader to guess the zone.
+pub fn export_line(w: Written) -> str {
+    "export docx=${w.docx} html=${w.html} docx_bytes=${w.docx_bytes} html_bytes=${w.html_bytes} time=UTC"
+}

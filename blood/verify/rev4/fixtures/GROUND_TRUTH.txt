@@ -1,0 +1,30 @@
+Ground truth for the rev-4 cross-check. Produced by the verifier with curl directly against the
+daemon, no app involved. Fixtures generated with `say -v Tingting` (zh_CN) and `afconvert`, or
+written as zero samples by python's wave module.
+
+Daemon probed: pid 94232, cwd /Users/wendic/cicada-src/tools, listening 127.0.0.1:8127
+(CICADA_ASR_PORT was set by whoever launched it; NOT mine, NOT killed by me).
+
+  GET /health -> 200 {"status":"ok","service":"cicada-local-asr","model":"qwen3-asr-0.6b-4bit",
+                      "loaded":true,"owners":[],"vocabulary_budget":1232}
+
+POST /audio/transcriptions -F file=@<wav> -F language=zh
+
+| fixture              | duration  | daemon answer                                                    | http | time     |
+|----------------------|-----------|------------------------------------------------------------------|------|----------|
+| speech1_16k.wav      | 5.288 s   | {"text":"今天我们要讨论三件事。第一件事，下周的发布计划。","language":"zh"} | 200  | 0.185 s  |
+| speech2_16k.wav      | 4.856 s   | {"text":"系统音频录制已经打开，会议记录会保存在本地。","language":"zh"}       | 200  | 0.148 s  |
+| silence_16k.wav      | 5.000 s   | {"text":""}                                                      | 200  | 0.0016 s |
+| silence_44k1.wav     | 3.000 s   | {"text":""}                                                      | 200  | 0.0018 s |
+
+The two speech answers are the exact sentences passed to `say`, so the daemon is the source of the
+text the app must print; a canned string in the app would have to match these bytes to hide.
+
+WHY SILENCE IS FAST, and why that matters for check 2: asr_service/app.py:59-62 short-circuits
+`energy = mean(abs(samples)) < 1e-4` and returns `{"text": ""}` with 200 before the model runs. So a
+silent segment reaches the app as **success with an empty string** - not an error, not a 500. That is
+precisely the case where a pump that treats "poll returned 1" as "commit a line" writes a blank or
+duplicated line. The app must commit nothing.
+
+Note for the app's own resampling: the fixtures are already 16 kHz, so the app's 48k->16k and
+44.1k->16k paths are exercised by the unit tests, not by these files.

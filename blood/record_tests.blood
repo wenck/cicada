@@ -1,0 +1,235 @@
+/// Unit tests for record.blood: the JSON shape the Mac app writes, the round trip through
+/// it, the append cap, the automatic title and the on-disk paths. Every case is pure.
+namespace app
+
+/// The three-line fixture the report quotes: one "them" line with a voice and a fix, one
+/// "them" line with neither, and one "me" line, so optional fields are covered on both
+/// sides of present/absent.
+priv fn fixture() -> Session {
+    let s = new_session("20261229-021000", "会议 12月29日 10:10", "2026-12-29T02:10:00Z")
+    append_line(mut s, TranscriptLine {
+        dst: .Some("我们把发布挪到 20 号。")
+        dst_lang: "zh"
+        fixes: []
+        id: "l1"
+        speaker: "them"
+        src: "Let's move the launch to the 20th."
+        src_lang: "en"
+        t: 521.34
+        via: .None
+        voice: .Some(3)
+    })
+    append_line(mut s, TranscriptLine {
+        dst: .None
+        dst_lang: "zh"
+        fixes: [LineFix { ask: .None, heard: "莫拉", off: .None, word: "Morpho", user: .None }]
+        id: "l2"
+        speaker: "them"
+        src: "莫拉 is hiring."
+        src_lang: "en"
+        t: 605.0
+        via: .Some("room")
+        voice: .None
+    })
+    append_line(mut s, TranscriptLine {
+        dst: .Some("OK, I'll look into it.")
+        dst_lang: "en"
+        fixes: []
+        id: "l3"
+        speaker: "me"
+        src: "好，我来看一下。"
+        src_lang: "zh"
+        t: 612.5
+        via: .None
+        voice: .None
+    })
+    s
+}
+
+/// A line with every optional field absent, for the "omitted" assertions.
+priv fn bare_line() -> TranscriptLine {
+    TranscriptLine {
+        dst: .None
+        dst_lang: "en"
+        fixes: []
+        id: "h1-1"
+        speaker: "them"
+        src: "hello"
+        src_lang: "en"
+        t: 0.0
+        via: .None
+        voice: .None
+    }
+}
+
+test "a 3-line session round-trips through to_json and from_json" {
+    let before = fixture()
+    let text = to_json(before)
+    let after = from_json(text)?
+    assert after.id == before.id
+    assert after.title == before.title
+    assert after.started_at == before.started_at
+    assert after.ended_at == .None
+    assert after.has_audio == before.has_audio
+    assert after.lines.len() == 3
+    loop (i = 0) {
+        if i >= 3u64 { break }
+        let a = after.lines.get(i)?
+        let b = before.lines.get(i)?
+        assert a.id == b.id
+        assert a.t == b.t
+        assert a.speaker == b.speaker
+        assert a.src == b.src
+        assert a.dst_lang == b.dst_lang
+        assert a.src_lang == b.src_lang
+        assert a.voice == b.voice
+        assert a.via == b.via
+        assert a.fixes.len() == b.fixes.len()
+        continue(i + 1)
+    }
+    // and the bytes are stable: re-encoding the parsed copy is the same text
+    assert to_json(after) == text
+}
+
+test "a line's fixes survive the round trip" {
+    let text = to_json(fixture())
+    let after = from_json(text)?
+    let l2 = after.lines.get(1)?
+    assert l2.fixes.len() == 1
+    let fix = l2.fixes.get(0)?
+    assert fix.heard == "莫拉"
+    assert fix.word == "Morpho"
+    assert fix.ask == .None
+    assert fix.off == .None
+    assert fix.user == .None
+}
+
+test "the session JSON has exactly the keys the Mac app writes" {
+    let text = to_json(fixture())
+    for key in ["\"id\"", "\"title\"", "\"startedAt\"", "\"lines\"", "\"hasAudio\""] {
+        assert text.contains(key)
+    }
+    for key in ["\"t\"", "\"speaker\"", "\"src\"", "\"srcLang\"", "\"dstLang\""] {
+        assert text.contains(key)
+    }
+    // snake_case leaks would mean a rename attribute was lost
+    assert !text.contains("src_lang")
+    assert !text.contains("dst_lang")
+    assert !text.contains("started_at")
+    assert !text.contains("has_audio")
+    // pretty: one key per line, two-space indent
+    assert text.starts_with("{\n  \"endedAt\"") || text.starts_with("{\n  \"hasAudio\"")
+    assert text.contains("\n  \"lines\": [\n    {\n      \"dst\"")
+}
+
+test "endedAt is omitted while live and present after finish_session" {
+    let live = fixture()
+    let live_text = to_json(live)
+    assert !live_text.contains("\"endedAt\"")
+    let done = fixture()
+    finish_session(mut done, "2026-12-29T03:10:00Z")
+    let done_text = to_json(done)
+    assert done_text.contains("\"endedAt\": \"2026-12-29T03:10:00Z\"")
+    let back = from_json(done_text)?
+    assert back.ended_at == .Some("2026-12-29T03:10:00Z")
+}
+
+test "absent optional fields are omitted, not written as null" {
+    let s = new_session("20261229-021000", "会议 12月29日 10:10", "2026-12-29T02:10:00Z")
+    append_line(mut s, bare_line())
+    let text = to_json(s)
+    assert !text.contains("\"dst\"")
+    assert !text.contains("\"voice\"")
+    assert !text.contains("\"via\"")
+    assert !text.contains("\"fixes\"")
+    assert !text.contains("null")
+    // the required keys are all still there
+    assert text.contains("\"id\": \"h1-1\"")
+    assert text.contains("\"t\": 0.0")
+    assert text.contains("\"speaker\": \"them\"")
+    assert text.contains("\"src\": \"hello\"")
+    assert text.contains("\"srcLang\": \"en\"")
+    assert text.contains("\"dstLang\": \"en\"")
+}
+
+test "append_line keeps at most MAX_LINES, newest last" {
+    let s = new_session("20261229-021000", "t", "2026-12-29T02:10:00Z")
+    loop (i = 0) {
+        if i >= MAX_LINES + 3u64 { break }
+        append_line(mut s, TranscriptLine {
+            dst: .None
+            dst_lang: "zh"
+            fixes: []
+            id: "l${i}"
+            speaker: "them"
+            src: "s"
+            src_lang: "en"
+            t: i.to_f64()
+            via: .None
+            voice: .None
+        })
+        continue(i + 1)
+    }
+    assert s.lines.len() == MAX_LINES
+    let first = s.lines.get(0)?
+    let last = s.lines.get(MAX_LINES - 1)?
+    assert first.id == "l3"
+    assert last.id == "l${MAX_LINES + 2u64}"
+}
+
+test "the automatic title is 会议 M月d日 HH:mm on the given clock" {
+    // UTC+8: 02:10Z is 10:10 there
+    assert default_title("2026-12-29T02:10:00Z", 8 * 3600) == "会议 12月29日 10:10"
+    // no zero padding on the month and day, like Swift's M月d日
+    assert default_title("2027-01-05T02:07:44Z", 8 * 3600) == "会议 1月5日 10:07"
+    // UTC
+    assert default_title("2026-12-29T02:10:00Z", 0) == "会议 12月29日 02:10"
+    // an unparseable date has no month or day to show
+    assert default_title("not a date", 8 * 3600) == "会议"
+}
+
+test "path helpers put the files in <root>/<id>" {
+    let root = "/Users/me/Library/Application Support/Cicada/Sessions"
+    // The folder itself is private; the file helpers show it, and each takes the root.
+    assert Record.session_json(root, "20261229-021000") == "${root}/20261229-021000/session.json"
+    assert Record.system_audio(root, "20261229-021000") == "${root}/20261229-021000/system.m4a"
+}
+
+test "the path helpers take the root, not the meeting folder" {
+    // The contract, pinned here in the file that owns the layout: both helpers take the
+    // ROOT and the id, and join the id themselves. Passing the meeting folder instead
+    // produced `<root>/<id>/<id>/session.json`, which is the double join that made every
+    // save fail while the read-back reported FAIL on a perfect record.
+    let root = "/r"
+    let id = "abc"
+    let folder = "${root}/${id}"
+    assert Record.session_json(root, id) == "/r/abc/session.json"
+    assert Record.system_audio(root, id) == "/r/abc/system.m4a"
+    // Each file sits directly in `<root>/<id>`, never one level deeper.
+    assert Record.session_json(root, id).starts_with(folder)
+    assert Record.system_audio(root, id).starts_with(folder)
+    assert !Record.session_json(root, id).contains("/abc/abc/")
+    assert !Record.system_audio(root, id).contains("/abc/abc/")
+    // The wrong call is still wrong, so this test fails if the contract is ever loosened.
+    assert Record.session_json(folder, id) == "/r/abc/abc/session.json"
+    assert Record.system_audio(folder, id) == "/r/abc/abc/system.m4a"
+}
+
+test "a Mac-written record with extra keys still loads" {
+    // The original writes notes, renamed, voiceNames and more; they must not be refused.
+    // Built by appending: adjacent string literals do not concatenate in Blood.
+    let text = "{\"endedAt\":\"2026-11-06T06:48:12Z\",\"hasAudio\":true,"
+    text.push("\"id\":\"20261106-140000\",\"lines\":[{\"dst\":\"我们把发布挪到 20 号。\",")
+    text.push("\"dstLang\":\"zh\",\"id\":\"l1\",\"speaker\":\"them\",")
+    text.push("\"src\":\"Let's move the launch to the 20th.\",\"srcLang\":\"en\",")
+    text.push("\"t\":521.34,\"voice\":3}],\"notes\":{\"summary\":\"x\"},\"renamed\":true,")
+    text.push("\"startedAt\":\"2026-11-06T06:00:00Z\",\"title\":\"发布会\",\"voiceNames\":{\"3\":\"Emma\"}}")
+    let s = from_json(text)?
+    assert s.id == "20261106-140000"
+    assert s.title == "发布会"
+    assert s.ended_at == .Some("2026-11-06T06:48:12Z")
+    assert s.lines.len() == 1
+    let l = s.lines.get(0)?
+    assert l.t == 521.34
+    assert l.voice == .Some(3)
+}

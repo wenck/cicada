@@ -1,0 +1,1127 @@
+/// Unit tests for the pure logic in logic.blood. No services: every case drives
+/// app.AppState/Transcript directly and asserts the observable result.
+namespace app
+
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 1e-9 }
+
+test "action codes pin the native enum values" {
+    assert Action.from_code(0) == Action.None
+    assert Action.from_code(1) == Action.OpenPanel
+    assert Action.from_code(2) == Action.Start
+    assert Action.from_code(3) == Action.Stop
+    assert Action.from_code(4) == Action.Quit
+    assert Action.from_code(5) == Action.None
+    assert Action.from_code(99) == Action.None
+    assert Action.from_code(std.u64.MAX) == Action.None
+}
+
+test "stop from error clears the message and returns to idle" {
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    fail_listening(mut s, "boom")
+    assert s.phase == Phase.Error
+    assert s.error == "boom"
+    assert !apply_action(mut s, Action.Stop, 1000)
+    assert s.phase == Phase.Idle
+    assert s.error.is_empty()
+    assert !s.listening
+    assert s.request == Request.Stop
+}
+
+test "stop_listening from error clears the message on its own" {
+    let s = AppState {}
+    fail_listening(mut s, "device gone")
+    assert s.error == "device gone"
+    stop_listening(mut s)
+    assert s.phase == Phase.Idle
+    assert s.error.is_empty()
+    assert !s.listening
+}
+
+test "phase labels are the Chinese menu strings" {
+    assert Phase.label(.Idle) == "空闲"
+    assert Phase.label(.Listening) == "正在听"
+    assert Phase.label(.Error) == "错误"
+}
+
+test "start moves idle to listening and arms an audio start request" {
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    assert s.phase == Phase.Listening
+    assert s.listening
+    assert s.request == Request.Start
+    assert s.error.is_empty()
+}
+
+test "a second start while listening does not reset the counters" {
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    s.samples = 42
+    s.blocks = 7
+    s.rms = 0.25
+    assert !apply_action(mut s, Action.Start, 1000)
+    assert s.phase == Phase.Listening
+    assert s.samples == 42
+    assert s.blocks == 7
+    assert near(s.rms, 0.25)
+}
+
+test "stop returns to idle and requests an audio stop" {
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    apply_tick(mut s, 0.5, 4800, 100, 48000.0)
+    assert s.rms > 0.0
+    assert s.level > 0.0
+    assert !apply_action(mut s, Action.Stop, 1000)
+    assert s.phase == Phase.Idle
+    assert !s.listening
+    assert s.request == Request.Stop
+    assert s.rms == 0.0
+    assert s.level == 0.0
+    assert s.samples == 4800
+    assert s.blocks == 100
+}
+
+test "stop_listening itself clears the meter without touching the counters" {
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    apply_tick(mut s, 0.25, 960, 12, 44100.0)
+    assert s.rms > 0.0 && s.level > 0.0
+    stop_listening(mut s)
+    assert s.phase == Phase.Idle
+    assert !s.listening
+    assert s.request == Request.Stop
+    assert s.rms == 0.0
+    assert s.level == 0.0
+    assert s.samples == 960
+    assert s.blocks == 12
+    assert near(s.rate, 44100.0)
+}
+
+test "a second session starts with an empty transcript" {
+    let s = AppState {}
+    push_transcript(mut s, "第一次")
+    assert s.transcript.display() == "第一次"
+    push_transcript(mut s, "草稿")
+    assert s.transcript.display() == "第一次\n草稿"
+    begin_listening(mut s, 1000)
+    assert s.transcript.display() == ""
+    assert s.transcript.committed == ""
+    push_transcript(mut s, "第二次")
+    assert s.transcript.display() == "第二次"
+}
+
+test "a second session restarts the audio counters at zero" {
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    apply_tick(mut s, 0.5, 4800, 100, 48000.0)
+    assert s.samples == 4800 && s.blocks == 100
+    begin_listening(mut s, 1000)
+    assert s.samples == 0
+    assert s.blocks == 0
+    assert s.rms == 0.0
+    assert s.level == 0.0
+    assert s.listening
+    assert s.request == Request.Start
+}
+
+test "stop while already idle changes nothing" {
+    let s = AppState { request: Request.None }
+    assert !apply_action(mut s, Action.Stop, 1000)
+    assert s.phase == Phase.Idle
+    assert s.request == Request.None
+}
+
+test "a failure shows the message and a restart clears it" {
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    s.level = 0.9
+    fail_listening(mut s, "microphone denied")
+    assert s.phase == Phase.Error
+    assert s.error == "microphone denied"
+    assert !s.listening
+    assert s.request == Request.None
+    assert near(s.level, 0.0)
+    assert !apply_action(mut s, Action.Start, 1000)
+    assert s.phase == Phase.Listening
+    assert s.error.is_empty()
+    assert s.request == Request.Start
+}
+
+test "quit is the only action that asks the loop to end" {
+    let s = AppState {}
+    assert !apply_action(mut s, Action.None, 1000)
+    assert !s.quit
+    assert !apply_action(mut s, Action.OpenPanel, 1000)
+    assert !s.quit
+    assert apply_action(mut s, Action.Quit, 1000)
+    assert s.quit
+}
+
+test "open panel makes a hidden panel visible and leaves it visible" {
+    let s = AppState { panel_visible: false }
+    assert !apply_action(mut s, Action.OpenPanel, 1000)
+    assert s.panel_visible
+    assert !apply_action(mut s, Action.OpenPanel, 1000)
+    assert s.panel_visible
+}
+
+test "the meter rises with rms and never leaves zero to one" {
+    assert near(level_from_rms(0.0), 0.0)
+    assert level_from_rms(0.0001) > 0.0
+    assert level_from_rms(0.01) < level_from_rms(0.02)
+    assert level_from_rms(0.02) < level_from_rms(0.1)
+    assert level_from_rms(0.1) < level_from_rms(0.5)
+    assert near(level_from_rms(0.25), 0.8)
+    assert level_from_rms(0.5) <= 1.0
+    assert near(level_from_rms(1.0), 1.0)
+    assert near(level_from_rms(1e6), 1.0)
+    assert near(level_from_rms(2.5), 1.0)
+}
+
+test "the meter follows the documented square root curve" {
+    // Expected values come from sqrt(rms) * 1.6 clamped to 1.0, not from the code.
+    // A linear rms * 3.2 curve gives 0.2 and 0.16 here, so these pin the curve shape.
+    assert near(level_from_rms(0.0625), 0.4)
+    assert near(level_from_rms(0.390625), 1.0)
+    assert near(level_from_rms(0.01), 0.16)
+    assert near(level_from_rms(0.25), 0.8)
+    assert near(level_from_rms(0.04), 0.32)
+}
+
+test "nan, negative and infinite rms fold into the meter range" {
+    assert near(level_from_rms(std.f64.NAN), 0.0)
+    assert near(level_from_rms(-0.5), 0.0)
+    assert near(level_from_rms(-1e9), 0.0)
+    assert near(level_from_rms(std.f64.INFINITY), 1.0)
+}
+
+test "format level prints three fixed decimals" {
+    assert format_level(0.0) == "0.000"
+    assert format_level(0.0123) == "0.012"
+    assert format_level(0.0124) == "0.012"
+    assert format_level(0.0126) == "0.013"
+    assert format_level(0.5) == "0.500"
+    assert format_level(0.999) == "0.999"
+    assert format_level(1.0) == "1.000"
+    assert format_level(0.0001) == "0.000"
+}
+
+test "format level rounds half up on the last decimal" {
+    assert format_level(0.0125) == "0.013"
+    assert format_level(0.0005) == "0.001"
+    assert format_level(0.015625) == "0.016"
+    assert format_level(0.9999) == "1.000"
+    assert format_level(0.9994) == "0.999"
+}
+
+test "format level clamps junk and huge readings" {
+    assert format_level(std.f64.NAN) == "0.000"
+    assert format_level(std.f64.NAN) != "1000000.000"
+    assert format_level(-0.5) == "0.000"
+    assert format_level(-0.25) == "0.000"
+    assert format_level(-1e9) == "0.000"
+    assert format_level(std.f64.INFINITY) == "1000000.000"
+    assert format_level(1e6) == "1000000.000"
+    assert format_level(5e6) == "1000000.000"
+}
+
+test "a tick raises the meter instantly and decays it by thirty percent" {
+    let s = AppState {}
+    apply_tick(mut s, 0.25, 480, 3, 44100.0)
+    assert near(s.rms, 0.25)
+    assert near(s.level, 0.8)
+    assert s.samples == 480
+    assert s.blocks == 3
+    assert near(s.rate, 44100.0)
+    apply_tick(mut s, 0.0, 960, 6, 0.0)
+    assert near(s.level, 0.56)
+    assert s.samples == 960
+    assert s.blocks == 6
+    assert near(s.rate, 44100.0)
+    apply_tick(mut s, 0.0, 1440, 9, 48000.0)
+    assert near(s.level, 0.392)
+    assert near(s.rate, 48000.0)
+}
+
+test "a loud tick wins over the decay instead of being averaged down" {
+    let s = AppState {}
+    apply_tick(mut s, 0.01, 1, 1, 48000.0)
+    let quiet = s.level
+    apply_tick(mut s, 0.5, 2, 2, 48000.0)
+    assert s.level > quiet
+    assert near(s.level, 1.0)
+}
+
+test "tick clamps rms and keeps the meter inside zero to one" {
+    let s = AppState {}
+    apply_tick(mut s, -3.0, 0, 0, 48000.0)
+    assert near(s.rms, 0.0)
+    assert near(s.level, 0.0)
+    apply_tick(mut s, 1e9, 0, 0, 48000.0)
+    assert near(s.rms, 1000000.0)
+    assert near(s.level, 1.0)
+    apply_tick(mut s, std.f64.NAN, 0, 0, 48000.0)
+    assert near(s.rms, 0.0)
+    assert s.level >= 0.0 && s.level <= 1.0
+}
+
+test "an empty final commits nothing, so a silent request cannot re-print the last line" {
+    // rev 4 transcribes a whole segment per request, and a silent segment returns 200
+    // with {"text":""}. With no partial fallback there is nothing to fall back to, so
+    // the transcript must be byte-identical before and after such a result. This is the
+    // duplicated-previous-line bug made structurally impossible rather than remembered.
+    let t = Transcript {}
+    Transcript.finish(mut t, "第一句")
+    assert t.committed == "第一句"
+    Transcript.finish(mut t, "")
+    assert t.committed == "第一句"
+    assert t.display() == "第一句"
+    // Repeated empty results change nothing either, and never add a blank line.
+    Transcript.finish(mut t, "")
+    Transcript.finish(mut t, "")
+    assert t.committed == "第一句"
+    assert t.committed.contains("\n") == false
+    assert t.display() == "第一句"
+}
+
+test "an empty final on a fresh transcript stays empty" {
+    let t = Transcript {}
+    Transcript.finish(mut t, "")
+    assert t.committed.is_empty()
+    assert t.display() == ""
+    std.bytes.validate_utf8(t.committed)?
+}
+
+test "two finals are separated by one newline and an empty one adds none" {
+    let t = Transcript {}
+    Transcript.finish(mut t, "first")
+    Transcript.finish(mut t, "")
+    Transcript.finish(mut t, "second")
+    assert t.committed == "first\nsecond"
+    assert t.display() == "first\nsecond"
+}
+
+test "a committed segment that overflows stays valid utf8 and bounded" {
+    let t = Transcript {}
+    let big = std.text.repeat("知", 3400)
+    assert big.len() == 10200
+    Transcript.finish(mut t, big)
+    assert t.committed.len() <= MAX_TRANSCRIPT
+    assert t.committed.len() == 3999
+    assert t.committed.is_char_boundary(0)
+    std.bytes.validate_utf8(t.committed)?
+    assert t.display().len() == 3999
+}
+
+test "appending only the new part of a longer session text" {
+    let t = Transcript {}
+    Transcript.finish(mut t, "今天天气不错。")
+    // The native side hands the whole session text; only the part beyond what is
+    // already committed may be appended, or the first sentence repeats.
+    let base = t.committed.clone()
+    let text = "今天天气不错。明天开会吧。"
+    assert text.starts_with(base)
+    Transcript.finish(mut t, text[base.len()..].clone())
+    assert t.display() == "今天天气不错。\n明天开会吧。"
+    assert t.committed == "今天天气不错。\n明天开会吧。"
+}
+
+test "committed base is empty on the first utterance" {
+    let t = Transcript {}
+    assert t.committed.is_empty()
+    Transcript.finish(mut t, "今天天气不错啊。")
+    assert t.display() == "今天天气不错啊。"
+}
+
+test "speech path and state fields are gone, and a struct update keeps the segment state" {
+    // The streaming recognizer's cache fields are deleted; what survives a struct update
+    // is the segment state, which is what a poll actually carries forward.
+    let fresh = AppState {}
+    assert fresh.transcript.committed == ""
+    let open = AppState { segment_started_ms: 1200, last_text_ms: 900 }
+    let next = AppState { phase: Phase.Listening, ..open }
+    assert next.segment_started_ms == 1200
+    assert next.last_text_ms == 900
+    assert next.phase == Phase.Listening
+}
+
+test "display shows committed text only" {
+    let t = Transcript {}
+    assert t.display() == ""
+    t.finish("one")
+    assert t.display() == "one"
+    t.finish("two")
+    assert t.display() == "one\ntwo"
+    t.clear()
+    assert t.display() == ""
+}
+
+test "clear drops the transcript" {
+    let t = Transcript { committed: "kept" }
+    t.clear()
+    assert t.committed.is_empty()
+    assert t.display() == ""
+}
+
+test "committed text keeps only the newest max transcript bytes" {
+    let t = Transcript {}
+    let big = std.text.repeat("a", MAX_TRANSCRIPT + 500)
+    t.finish(big)
+    assert t.committed.len() == MAX_TRANSCRIPT
+    assert t.committed == big[500..]
+}
+
+test "trimming lands on a utf8 boundary and never splits a character" {
+    let t = Transcript {}
+    let big = std.text.repeat("知", 1500)
+    assert big.len() == 4500
+    t.finish(big)
+    assert t.committed.len() <= MAX_TRANSCRIPT
+    assert t.committed.len() == 3999
+    assert t.committed == big[501..]
+    assert t.committed.starts_with("知")
+}
+
+test "a commit that overflows trims the older text and keeps the newest line" {
+    let t = Transcript {}
+    let filler = std.text.repeat("x", MAX_TRANSCRIPT)
+    t.finish(filler)
+    t.finish("tail")
+    assert t.committed.ends_with("tail")
+    assert t.committed.len() <= MAX_TRANSCRIPT
+    assert t.committed.contains("\ntail")
+}
+
+test "push transcript commits a segment and an empty result changes nothing" {
+    let s = AppState {}
+    push_transcript(mut s, "第一句")
+    assert s.transcript.committed == "第一句"
+    assert s.transcript.display() == "第一句"
+    // A silent segment returns empty text; it must not re-print the previous line, and
+    // the now-unused is_final flag must not reopen a partial path.
+    push_transcript(mut s, "")
+    push_transcript(mut s, "")
+    assert s.transcript.committed == "第一句"
+    assert s.transcript.display() == "第一句"
+    push_transcript(mut s, "第二句")
+    assert s.transcript.committed == "第一句\n第二句"
+}
+
+test "the log appends one newline terminated line per call" {
+    let s = AppState {}
+    append_log(mut s, "first")
+    append_log(mut s, "second")
+    assert s.log == "first\nsecond\n"
+}
+
+test "the log keeps only the newest max log bytes" {
+    let s = AppState {}
+    let line = std.text.repeat("z", 100)
+    for _ in 0..(MAX_LOG / 100 + 5) {
+        append_log(mut s, line)
+    }
+    assert s.log.len() <= MAX_LOG
+    assert s.log.len() == MAX_LOG
+    assert s.log.ends_with("\n")
+}
+
+test "log trimming never splits a multi byte character" {
+    let s = AppState {}
+    for _ in 0..900 {
+        append_log(mut s, "知了知了")
+    }
+    let full = std.text.repeat("知了知了\n", 900)
+    assert s.log.len() == 7999
+    assert s.log.is_char_boundary(0)
+    assert full.ends_with(s.log)
+    assert s.log.starts_with("了")
+    assert s.log.ends_with("知了知了\n")
+    std.bytes.validate_utf8(s.log)?
+}
+
+test "a cut landing inside a character advances to the next boundary" {
+    let s = AppState {}
+    append_log(mut s, std.text.repeat("知", 2667))
+    assert s.log.len() == 7999
+    assert s.log.is_char_boundary(0)
+    assert s.log.starts_with("知")
+    assert s.log.ends_with("知\n")
+    std.bytes.validate_utf8(s.log)?
+}
+
+// ---------------------------------------------------------------------------
+// Restart backoff
+// ---------------------------------------------------------------------------
+
+test "no signal never closes, at any silence, span or level" {
+    // The gate is SIGNAL, not text. A room that never rose above RMS_FLOOR submits no
+    // ASR request and logs no boundary, whatever the clocks say.
+    let silences = [0u64, 699u64, 700u64, 5000u64]
+    let spans = [0u64, 19999u64, 20000u64, std.u64.MAX]
+    let levels: [f64; 5] = [0.0, 0.005, 0.5, 1.0, std.f64.NAN]
+    for silence in silences {
+        for span in spans {
+            for rms in levels {
+                assert !segment_closed(false, silence, span, rms)
+            }
+        }
+    }
+    // The exact shape the old loop fired on: 700 ms of silence, a fresh segment.
+    assert !segment_closed(false, 700, 700, 0.0)
+    assert !segment_closed(false, 700, 0, 0.0)
+}
+
+test "the 20 s cap also requires signal: a silent span submits nothing" {
+    // The cap is the branch a careless edit lets through: without the signal gate
+    // ahead of it, a silent room would submit one request per 20 s forever, and log a
+    // boundary for each. Both the cap and the absolute span must stay shut.
+    assert !segment_closed(false, 0, 20000, 0.5)
+    assert !segment_closed(false, 0, 20000, 0.0)
+    assert !segment_closed(false, 5000, 20000, 0.005)
+    assert !segment_closed(false, std.u64.MAX, 20000, std.f64.NAN)
+    assert !segment_closed(false, 0, std.u64.MAX, 0.5)
+    assert !segment_closed(false, 5000, std.u64.MAX, 0.005)
+    assert !segment_closed(false, std.u64.MAX, std.u64.MAX, 0.0)
+    assert !segment_closed(false, std.u64.MAX, std.u64.MAX, std.f64.NAN)
+}
+
+test "a segment with only sub-floor noise never closes, even at the cap" {
+    // Noise under RMS_FLOOR is not signal: 0.005 is below the 0.01 floor, so it must
+    // stay open at the cap, at the absolute span, and at NaN (which counts as quiet).
+    assert !segment_closed(false, 5000, 20000, 0.005)
+    assert !segment_closed(false, std.u64.MAX, std.u64.MAX, 0.0)
+    assert !segment_closed(false, 5000, 20000, std.f64.NAN)
+    assert !segment_closed(false, std.u64.MAX, std.u64.MAX, std.f64.NAN)
+}
+
+test "a loud segment closes with no text: text cannot be the gate for segment ASR" {
+    // rev 4 transcribes a closed segment as one request, so no text exists while the
+    // segment is open. Both assertions below returned false under the old text gate,
+    // and a restored text gate breaks them again: the first is the ordinary quiet
+    // pause after speech, the second is the cap reached mid-talk with no result yet.
+    assert segment_closed(true, 700, 1000, 0.0)
+    assert segment_closed(true, 0, 20000, 0.5)
+    // And a segment that captured signal but whose level has since fallen is the
+    // common case: the room went quiet after a sentence.
+    assert segment_closed(true, 5000, 3000, 0.002)
+}
+
+test "signal plus the twenty second cap closes regardless of level and silence" {
+    let silences = [0u64, 1u64, 699u64, std.u64.MAX]
+    let spans = [20000u64, 20001u64, std.u64.MAX]
+    let levels: [f64; 5] = [0.0, 0.005, 0.5, 1.0, std.f64.NAN]
+    for silence in silences {
+        for span in spans {
+            for rms in levels {
+                assert segment_closed(true, silence, span, rms)
+            }
+        }
+    }
+}
+
+test "the cap boundary moved from 45 s to 20 s" {
+    // Pins the constant change: 30 s was below the old 45 s cap and stayed open, and
+    // must now close. 19_999 ms is still open, 20_000 ms closes.
+    assert SEGMENT_CAP_MS == 20000
+    assert !segment_closed(true, 0, 19999, 0.5)
+    assert segment_closed(true, 0, 20000, 0.5)
+    assert !segment_closed(true, 0, SEGMENT_CAP_MS - 1, 0.5)
+    assert segment_closed(true, 0, SEGMENT_CAP_MS, 0.5)
+    // A span that the old 45 s cap left open for 15 more seconds.
+    assert segment_closed(true, 0, 30000, 1.0)
+    assert segment_closed(true, std.u64.MAX, 30000, 1.0)
+    assert segment_closed(true, 0, 45000, 0.5)
+}
+
+test "a quiet pause at or past the threshold closes a segment that has signal" {
+    assert segment_closed(true, 700, 1000, 0.0)
+    assert segment_closed(true, 700, 1000, RMS_FLOOR)
+    assert segment_closed(true, 701, 1000, 0.0)
+    assert segment_closed(true, 5000, 1000, 0.005)
+    assert segment_closed(true, 700, 1000, std.f64.NAN)
+    assert segment_closed(true, 700, 19999, 0.0)
+}
+
+test "a pause below the threshold does not close a segment that has signal" {
+    assert !segment_closed(true, 0, 0, 0.0)
+    assert !segment_closed(true, 699, 1000, 0.0)
+    assert !segment_closed(true, 699, 1000, RMS_FLOOR)
+    assert !segment_closed(true, 699, 1000, std.f64.NAN)
+    assert !segment_closed(true, 100, 19999, 0.0)
+}
+
+test "audio above the floor keeps a segment with signal open below the cap" {
+    assert !segment_closed(true, 5000, 1000, 0.5)
+    assert !segment_closed(true, 5000, 1000, 0.011)
+    assert !segment_closed(true, std.u64.MAX, 1000, 1.0)
+    assert !segment_closed(true, std.u64.MAX, 19999, 1.0)
+}
+
+test "nan level counts as quiet so a broken meter cannot pin a segment open" {
+    assert segment_closed(true, 700, 1000, std.f64.NAN)
+    assert !segment_closed(true, 699, 1000, std.f64.NAN)
+    assert segment_closed(true, 700, 20000, std.f64.NAN)
+}
+
+test "the signal gate survives a whole simulated silent session" {
+    // The bug's end-to-end shape, driven only through the state: a session opens in
+    // a quiet room and no block ever rises above the floor. Across 60 s of 100 ms
+    // polls, which crosses the 20 s cap three times, the gate must stay shut, so the
+    // caller never closes a segment and never submits a request.
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    let now = 1000u64
+    let closed = 0u64
+    while now <= 61000 {
+        let silence = silence_ms(s, now)
+        let span = segment_ms(s, now)
+        // No block ever rose above RMS_FLOOR, so segment_has_signal(seg) stays false.
+        if segment_closed(false, silence, span, 0.0) {
+            closed += 1
+            note_segment(mut s, now)
+        }
+        now += 100
+    }
+    assert closed == 0
+    assert s.segments == 0
+    // And the same session with one block above the floor does close, so the gate is
+    // a gate rather than a permanently disabled rule.
+    assert segment_closed(true, 700, 20000, 0.0)
+}
+
+test "speech every 100 ms does not close on a single quiet instant at 700 ms" {
+    // The pause is time since the last signal, not the segment's age. This drives frames
+    // the way the poll does, over 1200 ms of unbroken speech: a loud block on every tick
+    // keeps pushing the pause out, so no tick is ever a pause, even though the segment
+    // passes 700 ms of age at t=1700. On the old code, where only the boolean was set,
+    // silence_ms was the segment's age, so every tick from 1700 on closed a segment
+    // mid-sentence and 1200 ms of speech produced four boundaries.
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    let now = 1000u64
+    let closed = 0u64
+    while now <= 2200 {
+        // A loud block on every single tick: the room is never quiet for a pause. The
+        // signal clock is main.blood's segment_note_level; this models its one effect.
+        s.last_text_ms = now
+        if segment_closed(true, silence_ms(s, now), segment_ms(s, now), 0.0) {
+            closed += 1
+            note_segment(mut s, now)
+        }
+        now += 100
+    }
+    assert closed == 0
+    assert s.segments == 0
+    // The segment is older than the pause threshold, yet the pause itself is zero.
+    assert segment_ms(s, 2200) == 1200
+    assert silence_ms(s, 2200) == 0
+}
+
+test "a single quiet tick between two loud ones is not a pause" {
+    // The mid-sentence case, in its smallest form: speech at 1000, one quiet frame at
+    // 1100, speech again at 1200. Under the age-based reading the 1100 frame saw
+    // silence_ms == 1000 and closed; with the pause clock it is a 100 ms gap.
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    // The frame at 1100 receives nothing, so the pause is 100 ms, not the age.
+    assert silence_ms(s, 1100) == 100
+    assert segment_ms(s, 1100) == 100
+    assert !segment_closed(true, silence_ms(s, 1100), segment_ms(s, 1100), 0.0)
+    // A moment later: the segment is 200 ms old and only 200 ms quiet.
+    assert silence_ms(s, 1200) == 200
+    assert segment_ms(s, 1200) == 200
+    assert !segment_closed(true, silence_ms(s, 1200), segment_ms(s, 1200), 0.0)
+}
+
+test "a real 700 ms pause after speech closes the segment" {
+    // Same shape, but the speech stops at 1700 and nothing follows. The segment closes
+    // at the first frame where 700 ms have passed since that last signal, and not before.
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    let now = 1000u64
+    let first_closed = 0u64
+    while now <= 4000 {
+        // segment_note_level records the clock of the last block above the floor.
+        if now <= 1700 { s.last_text_ms = now }
+        if segment_closed(true, silence_ms(s, now), segment_ms(s, now), 0.0) {
+            if first_closed == 0 { first_closed = now }
+            note_segment(mut s, now)
+        }
+        now += 100
+    }
+    // 1700 + 700 = 2400 is the first frame that is a full pause.
+    assert first_closed == 2400
+    assert s.segments > 0
+}
+
+test "a pause of 699 ms after the last signal does not close, 700 does" {
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    // The last signal was at 1000, which is what segment_note_level records.
+    assert !segment_closed(true, silence_ms(s, 1699), segment_ms(s, 1699), 0.0)
+    assert segment_closed(true, silence_ms(s, 1700), segment_ms(s, 1700), 0.0)
+}
+
+test "each signal moves the pause clock forward and nothing else" {
+    // segment_note_level in main.blood writes last_text_ms; this pins what the pause arm
+    // then reads, so a signal every 100 ms can never look like a pause.
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    assert s.last_text_ms == 1000
+    assert silence_ms(s, 1000) == 0
+    assert silence_ms(s, 1700) == 700
+    // A later signal moves the clock forward; the segment clock does not move with it.
+    let before = s.segment_started_ms
+    s.last_text_ms = 1500
+    assert silence_ms(s, 1500) == 0
+    assert silence_ms(s, 2199) == 699
+    assert s.segment_started_ms == before
+    assert s.segments == 0
+}
+
+test "note_segment restarts both clocks at the boundary" {
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    s.last_text_ms = 1200
+    note_segment(mut s, 1700)
+    assert s.segment_started_ms == 1700
+    assert s.last_text_ms == 1700
+    assert silence_ms(s, 1700) == 0
+}
+
+test "a new meeting opens with the gate closed, whatever the last one left" {
+    // What `note_session_started` used to pin, now that begin_listening is the only clock
+    // source: a fresh meeting never inherits the previous one's open segment, and its
+    // clock is real from the first frame so the cap can fire on that first segment.
+    let s = AppState {}
+    s.last_text_ms = 1000
+    assert s.last_text_ms == 1000
+    begin_listening(mut s, 2500)
+    assert s.segment_started_ms == 2500
+    assert s.last_text_ms == 2500
+}
+
+// ---------------------------------------------------------------------------
+// Clocks
+// ---------------------------------------------------------------------------
+
+test "silence and segment clocks saturate at zero" {
+    let s = AppState { last_text_ms: 5000, segment_started_ms: 3000 }
+    assert silence_ms(s, 5000) == 0
+    assert silence_ms(s, 5700) == 700
+    assert silence_ms(s, 6000) == 1000
+    assert silence_ms(s, 4999) == 0
+    assert silence_ms(s, 0) == 0
+    assert segment_ms(s, 3000) == 0
+    assert segment_ms(s, 34500) == 31500
+    assert segment_ms(s, 2999) == 0
+    assert segment_ms(s, 0) == 0
+}
+
+test "a fresh state has both clocks at zero" {
+    // R2-32: before the first session opens there is no silence and no segment to
+    // measure, so the clocks read 0 rather than the whole uptime.
+    let s = AppState {}
+    assert s.segment_started_ms == 0
+    assert s.last_text_ms == 0
+    assert silence_ms(s, 0) == 0
+    assert segment_ms(s, 0) == 0
+    assert silence_ms(s, 700) == 0
+    assert segment_ms(s, 45000) == 0
+    assert silence_ms(s, std.u64.MAX) == 0
+    assert segment_ms(s, std.u64.MAX) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Recording badge
+// ---------------------------------------------------------------------------
+
+test "format clock prints mm:ss with unbounded zero padded minutes" {
+    assert format_clock(0) == "00:00"
+    assert format_clock(1) == "00:01"
+    assert format_clock(9) == "00:09"
+    assert format_clock(59) == "00:59"
+    assert format_clock(60) == "01:00"
+    assert format_clock(61) == "01:01"
+    assert format_clock(192) == "03:12"
+    assert format_clock(3599) == "59:59"
+    // 3600 s is "60:00", not "1:00:00": there is no hours field.
+    assert format_clock(3600) == "60:00"
+    assert format_clock(3601) == "60:01"
+    assert format_clock(4503) == "75:03"
+    assert format_clock(359999) == "5999:59"
+    assert format_clock(360000) == "6000:00"
+}
+
+test "record badge names the recording state and carries the line count" {
+    assert record_badge(true, 0, 0) == "● 录制中 00:00 · 0 行"
+    assert record_badge(true, 192, 12) == "● 录制中 03:12 · 12 行"
+    assert record_badge(false, 0, 0) == "录制 00:00 · 0 行"
+    assert record_badge(false, 192, 12) == "录制 03:12 · 12 行"
+    // A long meeting keeps mm:ss and the line count in the same shape.
+    assert record_badge(true, 4503, 128) == "● 录制中 75:03 · 128 行"
+    assert record_badge(false, 359999, 1) == "录制 5999:59 · 1 行"
+}
+
+test "the recording state survives a struct update" {
+    let s = AppState {}
+    assert !s.record_active
+    assert s.record_secs == 0
+    assert s.record_lines == 0
+    assert s.record_folder.is_empty()
+    let live = AppState {
+        record_active: true,
+        record_secs: 192,
+        record_lines: 12,
+        record_folder: "/tmp/meeting",
+    }
+    let next = AppState { phase: Phase.Listening, ..live }
+    assert next.record_active
+    assert next.record_secs == 192
+    assert next.record_lines == 12
+    assert next.record_folder == "/tmp/meeting"
+}
+
+// ---------------------------------------------------------------------------
+// Restart scheduling
+// ---------------------------------------------------------------------------
+
+test "a segment boundary counts and reopens the segment clock" {
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    assert s.segments == 0
+    note_segment(mut s, 1700)
+    assert s.segments == 1
+    assert s.segment_started_ms == 1700
+    note_segment(mut s, 2000)
+    assert s.segments == 2
+    assert s.segment_started_ms == 2000
+    assert segment_ms(s, 2400) == 400
+}
+
+test "a boundary also restarts the pause clock" {
+    // R2-28: without this the same silence keeps closing segments, once per poll.
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    note_segment(mut s, 1700)
+    assert s.last_text_ms == 1700
+    assert silence_ms(s, 1700) == 0
+    assert silence_ms(s, 1800) == 100
+}
+
+test "twenty seconds of silence never fires a boundary per tick" {
+    // R2-28's reproduction shape: 100 ms ticks with no new text. The fix cannot
+    // stop a long silence from opening a boundary every 700 ms (that is what a
+    // pause rule means), but it must stop one boundary per tick, and the same
+    // stretch of silence must never close a second segment before 700 ms pass.
+    // The gate is opened explicitly here: the boundary rule is what this test
+    // measures, and a segment with no signal never closes at all (see the gate test).
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    s.last_text_ms = 1000
+    let now = 1000u64
+    let previous = 0u64
+    let fired = 0u64
+    while now <= 21000 {
+        let silence = silence_ms(s, now)
+        let span = segment_ms(s, now)
+        if segment_closed(true, silence, span, 0.0) {
+            if fired > 0 { assert now - previous >= SEGMENT_PAUSE_MS }
+            previous = now
+            fired += 1
+            note_segment(mut s, now)
+            s.last_text_ms = now
+        }
+        now += 100
+    }
+    // 20 s of unbroken silence is 200 ticks; the old bug fired on most of them.
+    assert fired <= 29
+    assert s.segments == fired
+    assert fired > 1
+}
+
+test "a boundary opens the next segment at the boundary instant" {
+    // Speech at 6000, boundary at 6300, pause checked at 7000. note_segment reopens the
+    // clock at the boundary, so the new segment really is 700 ms old at 7000 and a quiet
+    // pause there closes it. Under rev 4 a boundary IS the next segment's start; there is
+    // no session to restart, so this is the whole rule.
+    let at_boundary = AppState {}
+    begin_listening(mut at_boundary, 6000)
+    at_boundary.last_text_ms = 6000
+    note_segment(mut at_boundary, 6300)
+    at_boundary.last_text_ms = 6300
+    assert segment_ms(at_boundary, 7000) == 700
+    assert silence_ms(at_boundary, 7000) == 700
+    assert segment_closed(true, silence_ms(at_boundary, 7000), segment_ms(at_boundary, 7000), 0.0)
+
+    // And a boundary that did not move the segment clock would be the R2-29 bug:
+    // 400 ms old, yet the stale silence says 700.
+    let stale = AppState { segment_started_ms: 6600, last_text_ms: 6000 }
+    assert segment_ms(stale, 7000) == 400
+    assert silence_ms(stale, 7000) == 1000
+}
+
+test "the segmentation counter survives a struct update" {
+    let s = AppState {}
+    note_segment(mut s, 10)
+    let next = AppState { phase: Phase.Listening, ..s }
+    assert next.segments == 1
+    assert next.segment_started_ms == 10
+}
+
+// ---------------------------------------------------------------------------
+// Meeting boundary
+// ---------------------------------------------------------------------------
+
+test "begin_listening opens the first segment at the meeting's start and clears the gate" {
+    // Two things at once, and the second is what the cap depends on: the clocks belong to
+    // the NEW meeting (no stale value from the last one), and they are REAL, not 0, so
+    // segment_ms can grow past SEGMENT_CAP_MS on the very first segment. A clock left at
+    // 0 makes segment_ms return 0 forever, the cap never fires, and a talker with no
+    // 700 ms pause is never segmented.
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    s.last_text_ms = 5000
+    assert s.segment_started_ms == 1000
+    assert s.last_text_ms == 5000
+    // The user stops and starts again, this time at 90000.
+    stop_listening(mut s)
+    begin_listening(mut s, 90000)
+    // The new meeting's clock, not the old one's and not 0.
+    assert s.segment_started_ms == 90000
+    assert s.last_text_ms == 90000
+    // No stale age: the segment is 0 ms old at its own start, not an hour old.
+    assert segment_ms(s, 90000) == 0
+    assert silence_ms(s, 90000) == 0
+    // And the first frame of the new meeting cannot close anything: the segment carries
+    // no signal yet (segment_has_signal(seg) is false until a block rises above the
+    // floor), so the gate stays shut however much time passes.
+    assert !segment_closed(false, silence_ms(s, 150000), segment_ms(s, 150000), 0.5)
+}
+
+test "a second meeting starts clean even after a long first meeting" {
+    // The leak's worst shape: an hour-long first meeting, so every stale clock is far
+    // past the cap. Start must establish the new meeting's clock, not inherit the old one.
+    let s = AppState {}
+    begin_listening(mut s, 1000)
+    s.last_text_ms = 3600_000
+    let closed = segment_closed(true, silence_ms(s, 3600_100), segment_ms(s, 3600_100), 0.5)
+    assert closed
+    stop_listening(mut s)
+    begin_listening(mut s, 3700_000)
+    let now = 3700_100
+    assert s.segment_started_ms == 3700_000
+    assert segment_ms(s, now) == 100
+    assert !segment_closed(true, silence_ms(s, now), segment_ms(s, now), 0.5)
+    assert s.segments == 0
+}
+
+// ---------------------------------------------------------------------------
+// The cap on a live clock
+// ---------------------------------------------------------------------------
+
+test "a talker with no pause is segmented by the cap at 20 s, on the first segment" {
+    // The regression this pins: the cap was only ever tested by setting the clock by
+    // hand, so a clock left at 0 by the live Start path kept it dead and every test
+    // still passed. Here the clock comes only from begin_listening, the way the app
+    // establishes it, and nothing else touches segment_started_ms.
+    let s = AppState {}
+    begin_listening(mut s, 10000)
+    assert s.segment_started_ms == 10000
+    // 60 s of continuous speech at 100 ms ticks, loud on every tick: no 700 ms pause.
+    let now = 10000u64
+    let first_closed = 0u64
+    let first_closed_span = 0u64
+    let closed = 0u64
+    while now <= 70000 {
+        s.last_text_ms = now
+        let span = segment_ms(s, now)
+        if segment_closed(true, silence_ms(s, now), span, 0.5) {
+            if first_closed == 0 {
+                first_closed = now
+                first_closed_span = span
+            }
+            closed += 1
+            note_segment(mut s, now)
+        }
+        now += 100
+    }
+    // Exactly at the cap: 10000 + 20000 = 30000, and the span at that close is 20_000.
+    assert first_closed == 30000
+    assert first_closed_span == 20000
+    assert closed >= 3
+    // 19_999 ms is not enough, 20_000 is.
+    let edge = AppState {}
+    begin_listening(mut edge, 1000)
+    edge.last_text_ms = 1000
+    assert !segment_closed(true, silence_ms(edge, 20999), segment_ms(edge, 20999), 0.5)
+    assert segment_closed(true, silence_ms(edge, 21000), segment_ms(edge, 21000), 0.5)
+    assert segment_ms(edge, 20999) == 19999
+    assert segment_ms(edge, 21000) == 20000
+}
+
+test "the first segment's discard count is non-zero, so Stop never logs a silent zero" {
+    // stop_discards_open_segment derives its bytes from segment_ms, so a dead clock made
+    // it report 0 for the first segment of every meeting even after minutes of speech.
+    // This pins the two together: the cap fires AND the byte count is real.
+    let s = AppState {}
+    begin_listening(mut s, 10000)
+    s.last_text_ms = 10000
+    assert stop_discards_open_segment(true, segment_ms(s, 29000), 48000.0) == 3648000
+    // 19 s of the first segment: 19 * 48000 * 4 bytes, not zero.
+    assert stop_discards_open_segment(true, segment_ms(s, 29000), 48000.0) > 0
+    // And it agrees with the cap: at 20 s the same span is what a boundary would submit.
+    assert stop_discards_open_segment(true, segment_ms(s, 30000), 48000.0) == 3840000
+}
+
+// ---------------------------------------------------------------------------
+// Stop with an open segment
+// ---------------------------------------------------------------------------
+
+test "stop reports the bytes it throws away, and nothing when there is nothing to lose" {
+    // Stop cannot wait for a pause and has no reason to submit a request once the app is
+    // idle, so the open segment is discarded. The count is what the log reports.
+    assert stop_discards_open_segment(true, 2000, 48000.0) == 384000
+    assert stop_discards_open_segment(true, 1, 48000.0) == 192
+    assert stop_discards_open_segment(true, 500, 44100.0) == 88200
+    assert stop_discards_open_segment(true, 20000, 48000.0) == 3840000
+    // No signal: nothing was ever spoken, so nothing is lost.
+    assert stop_discards_open_segment(false, 20000, 48000.0) == 0
+    assert stop_discards_open_segment(false, 0, 48000.0) == 0
+    // No elapsed time, or an unusable rate: no frames, so no bytes.
+    assert stop_discards_open_segment(true, 0, 48000.0) == 0
+    assert stop_discards_open_segment(true, 2000, 0.0) == 0
+    assert stop_discards_open_segment(true, 2000, -1.0) == 0
+    assert stop_discards_open_segment(true, 2000, std.f64.NAN) == 0
+}
+
+// ---------------------------------------------------------------------------
+// Privacy
+// ---------------------------------------------------------------------------
+
+test "a fresh app is private and hides both windows from capture" {
+    let s = AppState {}
+    // The bar is a 1400x96 always-on-top window, so a fresh run must cover nothing
+    // until the user turns 字幕条 on from the menu.
+    assert !s.subtitle_visible
+    assert !s.capture_visible
+    assert screen_share_private(s)
+    assert s.privacy_sent == 99
+    assert privacy_line(s) == "privacy panel=hidden subtitle=hidden captures=off"
+}
+
+test "the subtitle toggle starts off, turns on, and turns back off" {
+    let s = AppState {}
+    assert !s.subtitle_visible
+    toggle_subtitle(mut s)
+    assert s.subtitle_visible
+    toggle_subtitle(mut s)
+    // A double click cannot leave the bar stuck on: two toggles return to the default.
+    assert !s.subtitle_visible
+    assert !s.capture_visible
+}
+
+test "sharing flips both windows into captures and back" {
+    // Listening is the only phase in which the bar exists, so the "shown" case is
+    // asserted there; that is the state a real screen share is in. The bar is turned
+    // on explicitly because it starts hidden.
+    let s = AppState { phase: Phase.Listening, subtitle_visible: true }
+    toggle_capture(mut s)
+    assert s.capture_visible
+    assert !screen_share_private(s)
+    assert privacy_line(s) == "privacy panel=shown subtitle=shown captures=on"
+    toggle_capture(mut s)
+    assert !s.capture_visible
+    assert screen_share_private(s)
+    assert privacy_line(s) == "privacy panel=hidden subtitle=hidden captures=off"
+}
+
+test "the subtitle bar follows its own toggle without touching the panel" {
+    let s = AppState { phase: Phase.Listening }
+    toggle_capture(mut s)
+    // Hidden by default even while listening and sharing.
+    assert privacy_line(s) == "privacy panel=shown subtitle=hidden captures=on"
+    toggle_subtitle(mut s)
+    assert s.subtitle_visible
+    assert s.capture_visible
+    assert privacy_line(s) == "privacy panel=shown subtitle=shown captures=on"
+    toggle_subtitle(mut s)
+    assert !s.subtitle_visible
+    assert privacy_line(s) == "privacy panel=shown subtitle=hidden captures=on"
+}
+
+test "turning the subtitle bar on while private leaves the line private" {
+    // With captures off there is nothing to expose, so the bar cannot become shown.
+    let s = AppState {}
+    toggle_subtitle(mut s)
+    assert s.subtitle_visible
+    assert privacy_line(s) == "privacy panel=hidden subtitle=hidden captures=off"
+    assert screen_share_private(s)
+    toggle_subtitle(mut s)
+    assert !s.subtitle_visible
+}
+
+test "privacy settings survive a struct update" {
+    let s = AppState {}
+    toggle_capture(mut s)
+    toggle_subtitle(mut s)
+    let next = AppState { phase: Phase.Listening, ..s }
+    assert next.capture_visible
+    assert next.subtitle_visible
+    assert !screen_share_private(next)
+    assert privacy_line(next) == "privacy panel=shown subtitle=shown captures=on"
+}
+
+test "a hidden panel is not shown even while sharing" {
+    // The panel word reports what a screen share would see, so a hidden panel is
+    // hidden whatever the capture switch says; captures=on says the switch is not why.
+    let s = AppState { phase: Phase.Listening, subtitle_visible: true }
+    toggle_capture(mut s)
+    assert privacy_line(s) == "privacy panel=shown subtitle=shown captures=on"
+    let hidden = AppState { panel_visible: false, ..s }
+    assert privacy_line(hidden) == "privacy panel=hidden subtitle=shown captures=on"
+    assert !screen_share_private(hidden)
+}
+
+test "a hidden panel stays hidden while private" {
+    let s = AppState { panel_visible: false }
+    assert privacy_line(s) == "privacy panel=hidden subtitle=hidden captures=off"
+    toggle_subtitle(mut s)
+    assert privacy_line(s) == "privacy panel=hidden subtitle=hidden captures=off"
+}
+
+test "both windows shown needs the panel, the bar and captures together" {
+    // Start from the state where both really are up, then remove one term at a time.
+    let s = AppState { phase: Phase.Listening, capture_visible: true, subtitle_visible: true }
+    assert privacy_line(s) == "privacy panel=shown subtitle=shown captures=on"
+    toggle_subtitle(mut s)
+    assert privacy_line(s) == "privacy panel=shown subtitle=hidden captures=on"
+    toggle_subtitle(mut s)
+    let no_panel = AppState { panel_visible: false, ..s }
+    assert privacy_line(no_panel) == "privacy panel=hidden subtitle=shown captures=on"
+    let idle = AppState { phase: Phase.Idle, capture_visible: true }
+    assert privacy_line(idle) == "privacy panel=shown subtitle=hidden captures=on"
+    let private = AppState { phase: Phase.Listening }
+    assert privacy_line(private) == "privacy panel=hidden subtitle=hidden captures=off"
+}
+
+test "the bar only reads shown while listening" {
+    // The reviewer's case: the bar exists only while Listening (main.blood's
+    // bar_should_show), so an Idle app with the toggle on must not claim it is up.
+    let idle = AppState { phase: Phase.Idle, subtitle_visible: true }
+    toggle_capture(mut idle)
+    assert idle.subtitle_visible
+    assert !screen_share_private(idle)
+    assert privacy_line(idle) == "privacy panel=shown subtitle=hidden captures=on"
+
+    let listening = AppState { phase: Phase.Listening, capture_visible: true, subtitle_visible: true }
+    assert privacy_line(listening) == "privacy panel=shown subtitle=shown captures=on"
+
+    let error = AppState { phase: Phase.Error, capture_visible: true, subtitle_visible: true }
+    assert privacy_line(error) == "privacy panel=shown subtitle=hidden captures=on"
+
+    // Still private with the toggle on: hidden for the stronger reason.
+    let private_idle = AppState { phase: Phase.Idle, subtitle_visible: true }
+    assert privacy_line(private_idle) == "privacy panel=hidden subtitle=hidden captures=off"
+}

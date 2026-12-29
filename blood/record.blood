@@ -1,0 +1,198 @@
+/// The meeting record: the on-disk shape of one meeting, its JSON, and where it lives.
+///
+/// This mirrors `SessionStore.swift` (the Mac app is the reference format; ports read and
+/// write it byte for byte): one folder per meeting under
+/// `Application Support/<SupportFolder>/Sessions/<id>/` holding `session.json`,
+/// `system.m4a` and `mic.m4a`. Nothing here touches the disk: the model, the JSON and the
+/// path building are pure so they are unit-tested without a file system, and the host
+/// layer writes the bytes at the paths `Record` builds.
+///
+/// Swift's encoder writes `"key" : value` (a space before the colon) with keys sorted;
+/// `std.json.encode_pretty` writes `"key": value` in declaration order. The field order
+/// below is therefore alphabetical by wire name, which reproduces Swift's key order
+/// exactly; only the space before the colon differs. See `to_json`.
+namespace app
+
+/// Every line a meeting keeps. The original appends without a limit (nothing in
+/// `SessionStore.append` trims), so this is a memory guard, not a behaviour match: a
+/// meeting would need about 80 hours of speech to reach it.
+pub const MAX_LINES: u64 = 50_000
+
+/// File names inside one meeting's folder, beside `session.json`.
+pub const SESSION_JSON: str = "session.json"
+pub const SYSTEM_AUDIO: str = "system.m4a"
+
+/// A word the AI service said speech recognition got wrong ("莫拉" → "Morpho").
+/// The line keeps what was heard (`src`) and carries its fixes.
+///
+/// Declared in wire-name order (`ask`, `from`, `off`, `to`, `user`) so the JSON matches
+/// Swift's sorted keys. `from`/`to` are spelled `heard`/`word` here because `from` and
+/// `to` read badly as Blood field names.
+@derive(std.Json)
+pub struct LineFix {
+    /// Waiting for the user (a name the app cannot check by sound): not applied until confirmed.
+    @std.Json(omit_empty)
+    pub ask: Option<bool> = .None
+    /// The words as they were heard.
+    @std.Json(rename: "from", omit_empty: true)
+    pub heard: str = ""
+    /// The user said no: kept so the same line is not fixed that way again.
+    @std.Json(omit_empty)
+    pub off: Option<bool> = .None
+    /// The words to show instead.
+    @std.Json(rename: "to", omit_empty: true)
+    pub word: str = ""
+    /// The user's own fix: a later pass never drops or overrides it.
+    @std.Json(omit_empty)
+    pub user: Option<bool> = .None
+}
+
+/// One transcript line, as `TranscriptLine` in the original.
+///
+/// Fields are declared in wire-name order so the emitted JSON is key-sorted like Swift's.
+/// `dst`, `voice`, `via` and `fixes` are things this prototype never produces; they stay
+/// in the struct with `omit_empty` so a record written here has the original's shape when
+/// they are absent, and so a record written by the Mac app decodes with them intact.
+@derive(std.Json)
+pub struct TranscriptLine {
+    /// The translation; absent until the line has one.
+    @std.Json(omit_empty)
+    pub dst: Option<str> = .None
+    /// The target language code.
+    @std.Json(rename: "dstLang")
+    pub dst_lang: str = ""
+    /// Words the AI service fixed; absent when none.
+    @std.Json(omit_empty)
+    pub fixes: Vec<LineFix> = []
+    /// A UUID-ish string, unique within the meeting.
+    pub id: str = ""
+    /// "them" (system audio) or "me" (microphone).
+    pub speaker: str = ""
+    /// What was heard, or what was said for a "me" line.
+    pub src: str = ""
+    /// The source language code.
+    @std.Json(rename: "srcLang")
+    pub src_lang: str = ""
+    /// Seconds from the start of the session.
+    pub t: f64 = 0.0
+    /// "room" when the room mic heard it; absent for the Mac's own audio.
+    @std.Json(omit_empty)
+    pub via: Option<str> = .None
+    /// Which of the other side's voices said it; absent when unknown.
+    @std.Json(omit_empty)
+    pub voice: Option<i64> = .None
+}
+
+/// One meeting, as `Session` in the original. Only the fields this prototype writes are
+/// modelled; the Mac app's `notes`, `renamed`, `voiceNames` and friends are ignored on
+/// decode (std.json skips unknown keys) rather than refused, so a real record still loads.
+///
+/// `startedAt`/`endedAt` are RFC 3339 strings, which is exactly what Swift's
+/// `dateEncodingStrategy = .iso8601` writes (`2026-12-29T02:10:00Z`). Blood has no date
+/// type that serialises itself, so they are `str` and the helpers below validate and
+/// format them through `std.time.parse_rfc3339`.
+@derive(std.Json)
+pub struct Session {
+    /// Absent while the meeting is live; Swift's `encodeIfPresent` omits it too.
+    @std.Json(rename: "endedAt", omit_empty: true)
+    pub ended_at: Option<str> = .None
+    /// Whether a recording sits beside `session.json`.
+    @std.Json(rename: "hasAudio")
+    pub has_audio: bool = false
+    pub id: str = ""
+    pub lines: Vec<TranscriptLine> = []
+    /// RFC 3339, UTC.
+    @std.Json(rename: "startedAt")
+    pub started_at: str = ""
+    pub title: str = ""
+}
+
+/// Where a meeting lives on disk. Pure: the host layer joins the results and writes.
+///
+/// `record_folder(root, id)` is `<root>/<id>`; the file helpers below put the names above
+/// inside it. Every helper takes the ROOT and the meeting id, never the meeting folder:
+/// `Record.session_json(root, id)` is `<root>/<id>/session.json`.
+@derive(Copy)
+pub struct Record {}
+
+/// The meeting's own folder: `<root>/<id>`.
+///
+/// A free `priv fn`, not a `Record` method: a private method is visible only inside its own
+/// file, and the public helpers below are the entry points other files call.
+priv fn record_folder(root: str, id: str) -> str { std.path.join(root, id) }
+
+/// `<root>/<id>/session.json`.
+pub fn Record.session_json(root: str, id: str) -> str {
+    std.path.join(record_folder(root, id), SESSION_JSON)
+}
+
+/// `<root>/<id>/system.m4a`: what was heard, the room mic folded in.
+pub fn Record.system_audio(root: str, id: str) -> str {
+    std.path.join(record_folder(root, id), SYSTEM_AUDIO)
+}
+
+/// A fresh live meeting: no lines, no end, no audio yet.
+pub fn new_session(id: str, title: str, started_at_iso: str) -> Session {
+    Session {
+        ended_at: .None
+        has_audio: false
+        id: id.clone()
+        lines: []
+        started_at: started_at_iso.clone()
+        title: title.clone()
+    }
+}
+
+/// Append one line, dropping the oldest once the meeting is past `MAX_LINES`.
+pub fn append_line(mut s: Session, move line: TranscriptLine) {
+    s.lines.push(move line)
+    let len = s.lines.len()
+    if len > MAX_LINES {
+        s.lines = s.lines.slice(len - MAX_LINES, len)
+    }
+}
+
+/// Close the meeting at `ended_at_iso` (RFC 3339).
+pub fn finish_session(mut s: Session, ended_at_iso: str) {
+    s.ended_at = .Some(ended_at_iso.clone())
+}
+
+/// The original's automatic title, `会议 M月d日 HH:mm` (for example `会议 12月29日 10:10`).
+///
+/// `offset_seconds` is the clock the title is written on, in seconds east of UTC (the
+/// original uses the system zone; +8 * 3600 for Asia/Singapore). A string `std.time` cannot
+/// parse as RFC 3339 falls back to the bare brand `会议`, since there is no date to show.
+pub fn default_title(started_at_iso: str, offset_seconds: i64) -> str {
+    let instant = std.time.parse_rfc3339(started_at_iso) catch { std.Malformed { .. } => return "会议" }
+    let local = std.time.at_offset(instant, offset_seconds)
+    let out = "会议 "
+    std.text.push_u64(mut out, local.date.month.to_u64())
+    out.push("月")
+    std.text.push_u64(mut out, local.date.day.to_u64())
+    out.push("日 ")
+    push_pad2(mut out, local.time.hour.to_u64())
+    out.push(":")
+    push_pad2(mut out, local.time.minute.to_u64())
+    out
+}
+
+/// `会议 12月29日 10:10`: pretty-printed, one key per line, two-space indent.
+///
+/// Key order is the struct's declaration order, which is alphabetical by wire name, so it
+/// matches Swift's `.sortedKeys`. Two differences remain, both cosmetic and both valid
+/// JSON: Swift writes `"key" : value` where this writes `"key": value`, and Swift writes a
+/// whole `Double` as `605` where this writes `605.0`. `json.loads` reads both, and a
+/// round-trip through `from_json` reproduces the same bytes.
+pub fn to_json(s: Session) -> str { std.json.encode_pretty(s) }
+
+/// Parse a `session.json` back into a `Session`. Unknown keys (the Mac app's `notes`,
+/// `voiceNames`, …) are skipped, so a real record loads.
+pub fn from_json(text: str) -> Session fails { std.json.Bad } {
+    std.json.decode<Session>(text)?
+}
+
+/// Append `v` zero-padded to two digits.
+priv fn push_pad2(mut out: str, v: u64) {
+    if v < 10 { out.push("0") }
+    std.text.push_u64(mut out, v)
+}

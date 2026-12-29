@@ -1,0 +1,131 @@
+/// C shims for the macOS host, system audio capture and speech recognition (a local HTTP
+/// daemon running Qwen3-ASR, not an Apple framework).
+/// Every symbol is implemented in native/*.m and named by package.blood's `ffi` block.
+/// The ABI is fixed: `[u8]`/`mut [u8]` pass as (pointer, length), `[f32]` as (pointer, count).
+///
+/// Width note: every length/count is `u64` on both sides, where C would idiomatically
+/// use `size_t`. They are the same width on arm64, so do not "fix" one side to `size_t`
+/// on its own: the pair must stay `u64` to keep the ABI identical.
+///
+/// Threading: `MacHost` calls belong on the main thread. `wake_fd` and `poll_action`
+/// take the action-queue lock, which the main thread can hold while blocked in
+/// `on_main`'s dispatch_sync, so calling them from a background thread can self-deadlock;
+/// the AppKit entry points hop to the main thread themselves but should still be called
+/// from it. `Audio` and `Asr` are safe from any thread.
+namespace app
+
+pub extern service MacHost {
+    fn start(title: [u8]) -> u64 = "cicada_host_start"
+    fn prepare_accessory() -> u64 = "cicada_host_prepare_accessory"
+    fn wake_fd() -> i32 = "cicada_host_wake_fd"
+    fn poll_action() -> u64 = "cicada_host_poll_action"
+    fn quit_requested() -> u64 = "cicada_host_quit_requested"
+    fn set_status(status: u64) -> u64 = "cicada_host_set_status"
+    /// Writes UTF-8 into `out`, NUL-terminated; returns bytes written excluding the NUL.
+    /// Returns 0 when `out` is NULL or `cap` is 0, so a probe call with cap 0 is safe.
+    fn preferred_locale(mut out: [u8]) -> u64 = "cicada_host_preferred_locale"
+    fn pump(seconds: f64) = "cicada_host_pump"
+    fn teardown() = "cicada_host_teardown"
+}
+
+pub extern service Audio {
+    fn permission() -> i32 = "cicada_audio_permission"
+    fn start() -> i32 = "cicada_audio_start"
+    fn stop() = "cicada_audio_stop"
+    fn running() -> i32 = "cicada_audio_running"
+    fn stage() -> i32 = "cicada_audio_stage"
+    fn last_error() -> i32 = "cicada_audio_last_error"
+    fn samples() -> u64 = "cicada_audio_samples"
+    /// Frames the ring had no room for, since the counters were reset. `samples()` counts every
+    /// frame the tap delivered, so a nonzero value here is the only evidence that a drain fell
+    /// behind and audio was discarded — the sample count alone cannot show it.
+    fn dropped() -> u64 = "cicada_audio_dropped"
+    fn blocks() -> u64 = "cicada_audio_blocks"
+    fn rms() -> f64 = "cicada_audio_rms"
+    fn peak() -> f64 = "cicada_audio_peak"
+    fn rate() -> f64 = "cicada_audio_rate"
+    fn channels() -> u64 = "cicada_audio_channels"
+    /// Copies up to `out.len()` mono samples and returns the count copied.
+    /// Returns 0 when the ring is empty, or when `out` is NULL or `cap` is 0.
+    fn drain(mut out: [f32]) -> u64 = "cicada_audio_drain"
+}
+
+/// The meeting recording (native/record.m): the system tap's mono float32 frames encoded to
+/// AAC and written to `system.aac` while a meeting runs, then rewrapped into `system.m4a`.
+/// ADTS is what survives a killed app: every complete frame is readable on its own, where an
+/// .m4a keeps its index at the end. This prototype has no microphone, so there is one
+/// recording, `system` (what the Mac played); the Mac app's `mic.m4a` has no counterpart.
+///
+/// The write path is the drain path on the main thread, never the realtime callback, so
+/// `write` may encode and block for a moment. `start` and `finish` are not realtime either.
+///
+/// Named `Recorder`, not `Record`: `record.blood` owns `app.Record`, the meeting's on-disk
+/// model. This service is the audio beside it.
+pub extern service Recorder {
+    /// Create `dir` if needed and open `dir/system.aac` (ADTS, AAC-LC, mono, 32 kbps) at
+    /// `sample_rate`, which should be `Audio.rate()`. A stale `system.aac` in `dir` is
+    /// replaced. Returns 0, or non-zero with the reason in `last_error`.
+    fn start(dir: [u8], sample_rate: f64) -> i32 = "cicada_record_start"
+    /// Append mono float32 frames as AAC. Returns frames accepted, or 0 when nothing is
+    /// recording or the write failed; a failed write ends the recording rather than leaving
+    /// a gap. Safe to call every frame: with no recording it is a no-op, not an error.
+    fn write(frames: [f32]) -> u64 = "cicada_record_write"
+    /// Finish the ADTS file so `finish` can rewrap it. Safe twice and safe with nothing
+    /// recording. Without it (a killed app) the `.aac` is still playable.
+    fn stop() = "cicada_record_stop"
+    /// Rewrap `dir/system.aac` into `dir/system.m4a` without re-encoding and remove the
+    /// `.aac`. On failure the `.aac` stays where it is, readable up to its last packet, and
+    /// the return is non-zero. Calling it on a meeting that already finished is a success
+    /// with nothing to do; on a folder with no recording it fails with a reason.
+    fn finish(dir: [u8]) -> i32 = "cicada_record_finish"
+    /// Bytes the recording occupies now: the `.aac` while it records, the `.m4a` after a
+    /// rewrap. 0 before any recording.
+    fn bytes() -> u64 = "cicada_record_bytes"
+    /// Frames accepted by the current recording, for the meeting's length. Reset by `start`.
+    fn frames() -> u64 = "cicada_record_frames"
+    /// Why the last call failed, as a static NUL-terminated string: empty when it did not.
+    /// Never NULL, and never freed by the caller.
+    fn last_error() -> std.ffi.CStr = "cicada_record_last_error"
+}
+
+/// The local Qwen3-ASR daemon (native/asr.m): an HTTP client for the Python service
+/// scripts/bundle.sh ships in `Contents/Resources/asr_service`, which the app launches
+/// itself. There is no Apple framework and no authorization to ask for; the daemon owns
+/// the model, and this side owns only the queue and the wire.
+///
+/// Audio goes out in segments, not as a stream: the caller closes a segment on a pause and
+/// hands the whole segment over once, so there is no partial text to read back.
+pub extern service Asr {
+    /// Open the session against the daemon on `port` and probe `/health`. Returns 0, or
+    /// non-zero with the reason in `error`. Adopts a daemon that is already running there.
+    fn start(port: i32) -> i32 = "cicada_asr_start"
+    fn stop() = "cicada_asr_stop"
+    /// Mono float32 at `rate`; returns a ticket id, or 0 when refused.
+    fn submit(samples: [f32], rate: f64, lang: [u8]) -> u64 = "cicada_asr_submit"
+    /// 1 with the next segment's text written into `out`, 0 when none, -1 on error.
+    fn poll(mut out: [u8]) -> i32 = "cicada_asr_poll"
+    /// Register this process as an owner of the daemon at `port`, so the daemon's watchdog
+    /// keeps it alive while we run and exits it once the last owner is gone. Must be called
+    /// after a successful start(), for an adopted daemon as well as one we launched, because
+    /// a daemon that never had an owner is never exited by its own watchdog.
+    /// Returns 0, or non-zero with the reason in `error`. A FAILED claim silently
+    /// reintroduces that orphan, so the caller must surface it rather than ignore it.
+    fn claim(port: i32, pid: u64) -> i32 = "cicada_asr_claim"
+    /// Drop this process's owner entry. The daemon exits by itself when the last owner is
+    /// gone; this client never posts /unload, which would kill another app's daemon.
+    /// Returns 0 when the request was queued, not when the daemon confirmed it: the DELETE is
+    /// fire-and-forget on a background queue, because waiting on its answer could stall the
+    /// quit path for two seconds. Non-zero means the request could not even be formed (a bad
+    /// port or pid), which is a caller bug worth reporting; a wire failure is dropped, since
+    /// nothing can act on it during a quit. The daemon's own watchdog does the exiting.
+    fn release(port: i32, pid: u64) -> i32 = "cicada_asr_release"
+    /// Why the last call failed, as a static NUL-terminated string: empty when it did not.
+    /// Never NULL, and never freed by the caller.
+    fn error() -> std.ffi.CStr = "cicada_asr_error"
+    /// Segments submitted and not yet answered, so a caller can show work in flight.
+    fn pending() -> u64 = "cicada_asr_pending"
+    /// How long the last answered segment took, in milliseconds.
+    fn last_ms() -> u64 = "cicada_asr_last_ms"
+    fn ok_count() -> u64 = "cicada_asr_ok_count"
+    fn fail_count() -> u64 = "cicada_asr_fail_count"
+}
