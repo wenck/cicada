@@ -1544,3 +1544,13 @@
 "标记这个人叫什么" = "Name this person";
 "标记人名…" = "Name…";
 "记住这个声音…" = "Remember This Voice…";
+
+"会议已结束 · 纪要没生成" = "Meeting ended · notes weren't generated";
+
+"%@ 很忙 · 这次纪要没生成" = "%@ is busy · these notes weren't generated";
+
+"连不上 %@ · 这次纪要没生成" = "Can't reach %@ · these notes weren't generated";
+
+"这次纪要没生成 · 稍后再试" = "These notes weren't generated · try again later";
+
+"这次纪要没生成 · 模型没有输出内容" = "These notes weren't generated · the model returned no content";

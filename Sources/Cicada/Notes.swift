@@ -124,6 +124,10 @@ final class NotesEngine: ObservableObject {
         /// The notes' own request couldn't reach the service (network, proxy, timeout). Another
         /// request failing, such as naming speakers, never sets this.
         case unreachable
+        /// The service answered, spent tokens on reasoning, and returned no content at all. Its own
+        /// state because it is neither truncation (content present, cut short) nor a network fault:
+        /// the model is wrong for this task, and retrying the same prompt against it reproduces it.
+        case noContent
         case failed
     }
 
@@ -312,15 +316,38 @@ final class NotesEngine: ObservableObject {
             // follow: given a long English meeting the model drifts into English. Say the language
             // again where it is read last, and try once more if the reply still isn't in it.
             var next = final ? await longFinal(lines, names: names, known: known, language: lang, startedAt: session.lines.first?.t ?? 0) : nil
+            // A cut reply (finish_reason "length") is retried once: the same prompt often finishes
+            // on a second attempt. A reply with no content at all is not retried — the model spent
+            // its budget on reasoning and reproduces that every time (measured 2/2), so retrying
+            // only doubles the wait. The two are told apart by `noContent` from the client.
+            var truncatedOnce = false
             for attempt in 1...(final || fresh ? 2 : 1) where next == nil {
-                let raw = try await ling.chat(content: prompt, instruction: "Update the notes. Write them in \(lang).",
-                                              priority: .notes, json: true, maxTokens: 6000, timeout: 90, patient: final)
-                guard let parsed = Self.parse(raw, times: lines.map(\.t), startedAt: session.lines.first?.t ?? 0) else { break }
+                let report: LingClient.ChatReport
+                do {
+                    report = try await ling.chatWithReport(content: prompt, instruction: "Update the notes. Write them in \(lang).",
+                                                           priority: .notes, json: true, maxTokens: 6000, timeout: 240, patient: final)
+                } catch LingClient.Failure.noContent {
+                    debugLog("notes: \(final ? "final" : "live") model returned no content (reasoning only), not retrying")
+                    state = .noContent
+                    return
+                }
+                // Truncation is authoritative: a reply cut at max_tokens can still balance its braces
+                // and parse as a partial object, so never commit one even if parse() succeeds.
+                if report.finishReason == "length" {
+                    debugLog("notes: \(final ? "final" : "live") reply cut at max_tokens (attempt \(attempt)), \(report.completionTokens) tokens")
+                    if !truncatedOnce { truncatedOnce = true; continue }
+                    break
+                }
+                guard let parsed = Self.parse(report.text, times: lines.map(\.t), startedAt: session.lines.first?.t ?? 0) else {
+                    debugLog("notes: \(final ? "final" : "live") reply did not parse (attempt \(attempt))")
+                    continue
+                }
                 if Self.written(parsed, in: lang) { next = parsed; break }
                 debugLog("notes: \(final ? "final" : "live") reply not in \(lang) (attempt \(attempt)), dropped")
             }
             guard var next else {
-                debugLog("notes: no usable reply, kept the previous notes")
+                // Never silent: the state says the pass did not land, and the window shows it.
+                debugLog("notes: \(final ? "final" : "live") pass did not produce usable notes")
                 state = .failed
                 return
             }
@@ -353,9 +380,20 @@ final class NotesEngine: ObservableObject {
             state = .rateLimited
         } catch LingClient.Failure.noKey {
             state = .noKey
-        } catch LingClient.Failure.network, LingClient.Failure.timeout {
+        } catch LingClient.Failure.network {
             debugLog("notes: update can't reach the service")
             state = .unreachable
+        } catch LingClient.Failure.timeout {
+            // The service was reached but did not finish in time: not the same as "can't reach it",
+            // and saying so would send the user to check a network that is working.
+            debugLog("notes: the service did not finish in time")
+            state = .failed
+        } catch LingClient.Failure.noContent {
+            // The service answered but the model put its whole budget into reasoning and returned
+            // nothing. Retrying the same prompt reproduces it (measured 2/2), so say what happened
+            // instead of looping.
+            debugLog("notes: the model returned no content (reasoning only)")
+            state = .noContent
         } catch {
             debugLog("notes: update failed \(error)")
             state = .failed
@@ -377,7 +415,7 @@ final class NotesEngine: ObservableObject {
                                          language: lang, final: true, names: names, part: (i + 1, parts.count), known: known)
                 group.addTask { [ling] in
                     let raw = try? await ling.chat(content: prompt, instruction: "Write the notes for this part. Write them in \(lang).",
-                                                   priority: .notes, json: true, maxTokens: 6000, timeout: 90)
+                                                   priority: .notes, json: true, maxTokens: 6000, timeout: 240, patient: true)
                     return (i, raw)
                 }
             }
@@ -401,7 +439,7 @@ final class NotesEngine: ObservableObject {
         let prompt = Self.mergePrompt(parts: notes, lines: lines, language: lang, voices: voices)
         for attempt in 1...2 {
             guard let raw = try? await ling.chat(content: prompt, instruction: "Merge the notes. Write them in \(lang).",
-                                                 priority: .notes, json: true, maxTokens: 6000, timeout: 90),
+                                                 priority: .notes, json: true, maxTokens: 6000, timeout: 240, patient: true),
                   var merged = Self.parse(raw, times: times, startedAt: startedAt) else { break }
             merged.topics = topics
             if Self.written(merged, in: lang) {

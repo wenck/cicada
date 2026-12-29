@@ -11,10 +11,12 @@ final class LingStub: URLProtocol, @unchecked Sendable {
     nonisolated(unsafe) static var sent: [(host: String, auth: String?)] = []
     /// Answers each request by what it asked, instead of `reply`.
     nonisolated(unsafe) static var respond: (([String: Any]) -> (Int, String))?
+    /// Fails every request with this error instead of answering (a dropped connection, a timeout).
+    nonisolated(unsafe) static var fail: Error?
     private static let lock = NSLock()
 
     static func reset(_ status: Int = 200, _ body: String) {
-        lock.withLock { reply = (status, body); seen = []; sent = []; respond = nil }
+        lock.withLock { reply = (status, body); seen = []; sent = []; respond = nil; fail = nil }
     }
 
     static func chatReply(_ text: String, finish: String? = "stop") -> String {
@@ -36,14 +38,20 @@ final class LingStub: URLProtocol, @unchecked Sendable {
             stream.close()
         }
         let body = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
-        let (status, text) = Self.lock.withLock {
+        let step: (status: Int, text: String, fail: Error?) = Self.lock.withLock {
             Self.seen.append((Date(), body))
             Self.sent.append((request.url?.host ?? "", request.value(forHTTPHeaderField: "Authorization")))
-            return Self.respond?(body) ?? Self.reply
+            if let fail = Self.fail { return (0, "", fail) }
+            let (status, text) = Self.respond?(body) ?? Self.reply
+            return (status, text, nil)
         }
-        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+        if let fail = step.fail {
+            client?.urlProtocol(self, didFailWithError: fail)
+            return
+        }
+        let response = HTTPURLResponse(url: request.url!, statusCode: step.status, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(text.utf8))
+        client?.urlProtocol(self, didLoad: Data(step.text.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
 }
@@ -365,6 +373,85 @@ final class LingStub: URLProtocol, @unchecked Sendable {
         let times = LingStub.seen.map(\.at)
         for (a, b) in zip(times, times.dropFirst()) {
             #expect(b.timeIntervalSince(a) >= 0.55)
+        }
+    }
+
+    // MARK: Empty content, reports and failures
+
+    private func chatResponse(_ message: [String: Any], finish: String? = "stop",
+                       usage: [String: Any]? = nil) -> String {
+        var choice: [String: Any] = ["message": message]
+        if let finish { choice["finish_reason"] = finish }
+        var root: [String: Any] = ["choices": [choice]]
+        if let usage { root["usage"] = usage }
+        return String(data: try! JSONSerialization.data(withJSONObject: root), encoding: .utf8)!
+    }
+
+    @Test func emptyContentSpentOnReasoningIsNoContent() async throws {
+        let ling = client()
+        LingStub.reset(200, chatResponse(["content": " \n"], usage: [
+            "prompt_tokens": 100, "completion_tokens": 6000,
+            "completion_tokens_details": ["reasoning_tokens": 6000],
+        ]))
+        await #expect(throws: LingClient.Failure.noContent) {
+            try await ling.chat(content: "x", instruction: "Notes.", priority: .notes, json: true)
+        }
+        // Not retried: a second attempt repeats the same empty reply.
+        #expect(LingStub.seen.count == 1)
+    }
+
+    @Test func emptyContentWithReasoningContentIsNoContent() async throws {
+        let ling = client()
+        // No usage detail block: the message's reasoning_content says where the tokens went.
+        LingStub.reset(200, chatResponse(["content": "", "reasoning_content": "Let me think about the notes…"]))
+        await #expect(throws: LingClient.Failure.noContent) {
+            try await ling.chat(content: "x", instruction: "Notes.", priority: .notes, json: true)
+        }
+        // Top-level usage.reasoning_tokens counts too.
+        LingStub.reset(200, chatResponse(["content": ""], usage: [
+            "prompt_tokens": 100, "completion_tokens": 6000, "reasoning_tokens": 6000,
+        ]))
+        await #expect(throws: LingClient.Failure.noContent) {
+            try await ling.chat(content: "x", instruction: "Notes.", priority: .notes, json: true)
+        }
+    }
+
+    @Test func aReplyCutAtMaxTokensStillReturnsItsText() async throws {
+        let ling = client()
+        LingStub.reset(200, chatResponse(["content": "{\"title\": \"周会\""], finish: "length", usage: [
+            "prompt_tokens": 100, "completion_tokens": 6000,
+            "completion_tokens_details": ["reasoning_tokens": 0],
+        ]))
+        let text = try await ling.chat(content: "x", instruction: "Notes.", priority: .notes, json: true)
+        #expect(text == "{\"title\": \"周会\"")
+    }
+
+    @Test func chatWithReportReturnsFinishReasonAndTokenCounts() async throws {
+        let ling = client()
+        LingStub.reset(200, chatResponse(["content": " {\"ok\": true} "], finish: "stop", usage: [
+            "prompt_tokens": 10093, "completion_tokens": 2871,
+            "completion_tokens_details": ["reasoning_tokens": 1261],
+        ]))
+        let report = try await ling.chatWithReport(content: "x", instruction: "Notes.", priority: .notes, json: true)
+        #expect(report.text == "{\"ok\": true}")
+        #expect(report.finishReason == "stop")
+        #expect(report.promptTokens == 10093 && report.completionTokens == 2871 && report.reasoningTokens == 1261)
+    }
+
+    @Test func timedOutMapsToTimeoutAndUnreachableMapsToNetwork() async throws {
+        let ling = client()
+        LingStub.reset(200, "")
+        LingStub.fail = URLError(.timedOut)
+        await #expect(throws: LingClient.Failure.timeout) {
+            try await ling.chat(content: "x", instruction: "y", priority: .translate)
+        }
+        LingStub.fail = URLError(.cannotConnectToHost)
+        await #expect(throws: LingClient.Failure.network) {
+            try await ling.chat(content: "x", instruction: "y", priority: .translate)
+        }
+        LingStub.fail = URLError(.cannotFindHost)
+        await #expect(throws: LingClient.Failure.network) {
+            try await ling.chat(content: "x", instruction: "y", priority: .translate)
         }
     }
 

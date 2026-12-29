@@ -226,6 +226,38 @@ struct AIConfig: Equatable {
         return c
     }
 
+    /// Models measured to be unusable for notes on a custom service: they spend the whole output
+    /// budget on reasoning and return empty content (mimo-v2.6-pro: 4 of 5 runs, 74-99 s each), or
+    /// do not exist on the gateway at all (Ling's names). A stored setting pointing at one of these
+    /// is not left to fail every meeting: the notes path uses the measured working model instead,
+    /// and says so once in the UI. Translation and speech keep whatever the user chose.
+    static let notesKnownBad: Set<String> = [
+        "xiaomi/mimo-v2.6-pro", "mimo-v2.6-pro",
+        "xiaomi/mimo-v2.7-preview", "mimo-v2.7-preview",
+        "Ling-3.1-flash", "Ling-3.0-flash",
+        "xiaomi/Ling-3.1-flash", "xiaomi/Ling-3.0-flash",
+        "inclusionai/ling-3.1-flash", "inclusionai/ling-3.0-flash",
+    ]
+    /// The notes model measured to work: valid notes JSON in 6-11 s, no reasoning exhaustion.
+    static let notesFallbackModel = "xiaomi/mimo-v2.6-pro-ultraspeed"
+
+    /// True when the stored notes model is one `notesKnownBad` names, so the UI can say the notes
+    /// path is running on the fallback rather than the setting the user has.
+    var notesModelReplaced: Bool {
+        guard provider.id == .custom else { return false }
+        let chosen = (notesModel ?? textModel).trimmingCharacters(in: .whitespaces)
+        return Self.notesKnownBad.contains(chosen)
+    }
+
+    /// The notes call's config with a bad stored model replaced. The replacement is reported, never
+    /// silent: `notesModelReplaced` drives one line in the notes window.
+    var forNotesWorking: AIConfig {
+        var c = forNotes
+        guard c.provider.id == .custom, c.notesModelReplaced else { return c }
+        c.textModel = Self.notesFallbackModel
+        return c
+    }
+
     /// The voices the room can pick from with this service.
     var voices: [CloudVoice] {
         guard hasVoices else { return [] }

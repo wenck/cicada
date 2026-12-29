@@ -635,8 +635,10 @@ struct NotesWindowView: View {
                 HStack(spacing: 8) {
                     if session != nil && engine.state == .updating {
                         ProgressView().controlSize(.small)
-                    } else if session != nil {
+                    } else if session != nil && notesLanded {
                         Image(systemName: "checkmark.circle.fill").foregroundStyle(Palette.accent)
+                    } else if session != nil && notesFailed {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Palette.error)
                     }
                     Text(endedText).font(.ui( 13, weight: .semibold)).lineLimit(2)
                 }
@@ -672,11 +674,32 @@ struct NotesWindowView: View {
         return model.notesChoice(id) == "source" ? ("mine", settings.myLanguage) : ("source", source)
     }
 
+    /// The finished notes are on screen: they exist and no pass is running or in trouble.
+    private var notesLanded: Bool { !engine.notes.isEmpty && engine.state == .idle }
+
+    /// The notes never landed because the last pass said why. `.noKey` is not here: an ended record
+    /// without a key never asked, and 文字记录已保存 is still true. `default` keeps any later state
+    /// like `.noContent` honest.
+    private var notesFailed: Bool {
+        guard engine.notes.isEmpty else { return false }
+        switch engine.state {
+        case .failed, .unreachable, .rateLimited, .invalidKey, .noContent: return true
+        case .idle, .updating, .noKey: return false
+        default: return true
+        }
+    }
+
+    /// A record that has ended with nothing to show for it: its own banners stay visible.
+    private var endedWithoutNotes: Bool { !live && session != nil && engine.notes.isEmpty }
+
     private var endedText: String {
         guard session != nil else { return L("现在没有在记录") }
         if engine.state == .updating { return L("会议已结束，正在整理完整版纪要…") }
-        if engine.state == .noKey || engine.notes.isEmpty { return L("会议已结束，文字记录已保存") }
-        return L("会议已结束，完整版纪要已整理好 · ") + targetName(model.notesLanguageCode(session?.id ?? ""))
+        if !engine.notes.isEmpty {
+            return L("会议已结束，完整版纪要已整理好 · ") + targetName(model.notesLanguageCode(session?.id ?? ""))
+        }
+        if notesFailed { return L("会议已结束 · 纪要没生成") }
+        return L("会议已结束，文字记录已保存")
     }
 
     // MARK: Banners (key and service states)
@@ -705,28 +728,39 @@ struct NotesWindowView: View {
             StatusLine(tone: .needsYou, text: lastCovered > 0 ? L("key 失效了 · 纪要停在 \(NotesEngine.clock(lastCovered))")
                                                               : L("key 失效了 · 纪要等新的 key"),
                        action: (L("换 key"), { model.openSettings(.ai) }))
-        // The rest is about a round of the meeting going on now: a record opened later has none.
-        case .rateLimited where live:
-            StatusLine(tone: .waiting, text: L("\(serviceLabel) 很忙 · 纪要稍后补上，字幕照常"))
+        // A live round retries by itself; an ended record with no notes has no next round, so its
+        // failure stays up and says so. A record opened later has no round at all.
+        case .rateLimited where live || endedWithoutNotes:
+            StatusLine(tone: .waiting, text: live ? L("\(serviceLabel) 很忙 · 纪要稍后补上，字幕照常")
+                                                   : L("\(serviceLabel) 很忙 · 这次纪要没生成"))
         // Both: the notes' own request failed, and the service doesn't answer anything. Notes that
         // only timed out while translations still came back aren't "can't reach"; the next round retries.
         // The retry that follows (`updating`) hangs as long as a timeout: the line stays meanwhile.
-        case .unreachable where live && model.ling.aiCheck.failure?.reason == .unreachable,
+        // For an ended record the health check may be stale, so the state alone decides.
+        case .unreachable where (live && model.ling.aiCheck.failure?.reason == .unreachable) || endedWithoutNotes,
              .updating where live && model.ling.aiCheck.failure?.reason == .unreachable:
-            if model.ling.aiCheck.localNetworkDenied {
+            if live, model.ling.aiCheck.localNetworkDenied {
                 StatusLine(tone: .needsYou, text: L("连不上 \(serviceLabel) · 缺本地网络权限"),
                            action: (L("去开启"), { model.openLocalNetworkSettings() }))
             } else {
                 // The network or the proxy, not the notes: it picks up by itself. Where the service
                 // also hears the meeting (Intel) the subtitles wait too.
-                StatusLine(tone: .waiting, text: Recognition.cloudOnly
-                           ? L("字幕和纪要等 \(serviceLabel) 恢复 · 连上后自动继续")
-                           : lastCovered > 0 ? L("纪要等 \(serviceLabel) 恢复 · 停在 \(NotesEngine.clock(lastCovered))，字幕照常")
-                                             : L("纪要等 \(serviceLabel) 恢复 · 字幕照常"),
+                StatusLine(tone: .waiting, text: live
+                           ? Recognition.cloudOnly
+                             ? L("字幕和纪要等 \(serviceLabel) 恢复 · 连上后自动继续")
+                             : lastCovered > 0 ? L("纪要等 \(serviceLabel) 恢复 · 停在 \(NotesEngine.clock(lastCovered))，字幕照常")
+                                               : L("纪要等 \(serviceLabel) 恢复 · 字幕照常")
+                           : L("连不上 \(serviceLabel) · 这次纪要没生成"),
                            action: model.canSwitchToLing ? (L("改用 Ling"), { model.switchToLing() }) : nil)
             }
-        case .failed where live:
-            StatusLine(tone: .info, text: L("这轮纪要没写好 · 下轮自动补上"))
+        case .failed where live || endedWithoutNotes:
+            StatusLine(tone: .info, text: live ? L("这轮纪要没写好 · 下轮自动补上")
+                                                : L("这次纪要没生成 · 稍后再试"))
+        // The model answered but wrote nothing: retrying the same prompt would repeat it, so the
+        // ended line stays up and the only way out is another service.
+        case .noContent where live || endedWithoutNotes:
+            StatusLine(tone: .waiting, text: L("这次纪要没生成 · 模型没有输出内容"),
+                       action: model.canSwitchToLing ? (L("改用 Ling"), { model.switchToLing() }) : nil)
         default:
             EmptyView()
         }

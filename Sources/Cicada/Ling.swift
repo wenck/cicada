@@ -158,6 +158,12 @@ final class LingClient: ObservableObject {
 
     enum Failure: Error, Equatable {
         case noKey, invalidKey, rateLimited, hijacked, timeout, http(Int), network, parse
+        /// HTTP 200 with nothing to show: the reply's content is empty (or whitespace) because the
+        /// model spent its completion tokens on reasoning (usage reasoning tokens > 0, or a non-empty
+        /// `reasoning_content` on the message). Its own class, distinct from `parse` (content was
+        /// present but not usable JSON) and from `timeout`/`network` (the service answered).
+        /// A retry against the same model repeats it, so it is not retryable.
+        case noContent
     }
 
     static let models = AIProvider.ling.textModels.map(\.id)
@@ -625,12 +631,44 @@ final class LingClient: ObservableObject {
     func chat(content: String, instruction: String, priority: Priority, json: Bool = false,
               maxTokens: Int = 1024, timeout: TimeInterval = 30, model: String? = nil, audio: Data? = nil,
               role: String? = nil, patient: Bool = false, onQueued: ((Double) -> Void)? = nil) async throws -> String {
+        try await chatCore(content: content, instruction: instruction, priority: priority, json: json,
+                           maxTokens: maxTokens, timeout: timeout, model: model, audio: audio, role: role,
+                           patient: patient, onQueued: onQueued).text
+    }
+
+    /// One chat completion with how it ended: the reply text, its `finish_reason` and its token
+    /// counts. A caller that must tell a reply cut at `maxTokens` (`finish_reason == "length"`) from
+    /// a complete one reads the report instead of guessing from the text.
+    func chatWithReport(content: String, instruction: String, priority: Priority, json: Bool = false,
+                        maxTokens: Int = 1024, timeout: TimeInterval = 30, model: String? = nil,
+                        role: String? = nil, patient: Bool = false) async throws -> ChatReport {
+        try await chatCore(content: content, instruction: instruction, priority: priority, json: json,
+                           maxTokens: maxTokens, timeout: timeout, model: model, audio: nil, role: role,
+                           patient: patient, onQueued: nil)
+    }
+
+    /// What one chat call returned beyond the text: how it ended and what it cost.
+    /// `reasoningTokens` is the part of `completionTokens` spent thinking (0 when unreported).
+    struct ChatReport {
+        let text: String
+        let finishReason: String?
+        let promptTokens: Int
+        let completionTokens: Int
+        let reasoningTokens: Int
+    }
+
+    /// The one request/retry path both `chat` and `chatWithReport` share.
+    private func chatCore(content: String, instruction: String, priority: Priority, json: Bool,
+                          maxTokens: Int, timeout: TimeInterval, model: String?, audio: Data?,
+                          role: String?, patient: Bool, onQueued: ((Double) -> Void)?) async throws -> ChatReport {
         let all = config()
         // Notes (实时纪要, 说话人, a file's corrections) go to their own model or server when set.
         let notesSide = priority == .notes && all.notesApart
         // 另一个服务 with an address that can't be used: never hand the notes' key to translation's server.
         if notesSide && all.notesBadAddress { throw Failure.noKey }
-        let c = notesSide ? all.forNotes : all
+        // Notes run on the measured working model when the stored one is known bad; translation
+        // and speech keep the user's choice.
+        let c = notesSide ? all.forNotesWorking : all
         guard let key = notesSide ? notesKey : key else { throw Failure.noKey }
         // A key known to be refused isn't sent again: the notes' own, or translation's when they share it.
         let refused = notesSide ? aiCheck.notes?.reason == .invalidKey || (!notesHasOwnKey && keyState == .invalid)
@@ -680,23 +718,40 @@ final class LingClient: ObservableObject {
                     root = try await postChat(body, base: c.base, key: key, timeout: timeout, notes: notesSide)
                 }
                 guard let choice = (root["choices"] as? [[String: Any]])?.first,
-                      let message = choice["message"] as? [String: Any],
-                      let text = message["content"] as? String else { throw Failure.parse }
+                      let message = choice["message"] as? [String: Any] else { throw Failure.parse }
                 let finish = choice["finish_reason"] as? String
-                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let usage = root["usage"] as? [String: Any]
+                let details = usage?["completion_tokens_details"] as? [String: Any]
+                let promptTokens = usage?["prompt_tokens"] as? Int ?? 0
+                let completionTokens = usage?["completion_tokens"] as? Int ?? 0
+                let reasoningTokens = details?["reasoning_tokens"] as? Int ?? usage?["reasoning_tokens"] as? Int ?? 0
+                let raw = message["content"] as? String
+                let trimmed = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let reasoningContent = (message["reasoning_content"] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                // A 200 with nothing to show: the model spent every completion token on reasoning
+                // (measured: xiaomi/mimo-v2.6-pro spent 6000/6000 and returned empty content in
+                // 74-99 s) or left its thinking in `reasoning_content`. A retry repeats it, so it
+                // is not in the retryable set below.
+                if trimmed.isEmpty && (reasoningTokens > 0 || !reasoningContent.isEmpty) {
+                    let ms = Int(Date().timeIntervalSince(started) * 1000)
+                    debugLog("ling: \(priority) no-content \(ms) ms tokens=\(promptTokens)/\(completionTokens) reasoning=\(reasoningTokens) finish=\(finish ?? "nil")")
+                    throw Failure.noContent
+                }
+                guard raw != nil else { throw Failure.parse }
                 if (finish == nil && c.provider.id == .ling) || Self.hijackPrefixes.contains(where: { trimmed.hasPrefix($0) }) {
                     debugLog("ling: \(priority) search-style reply dropped (finish=\(finish ?? "nil"))")
                     throw Failure.hijacked
                 }
                 let ms = Int(Date().timeIntervalSince(started) * 1000)
-                let usage = root["usage"] as? [String: Any]
                 // A reply cut at max_tokens is usually half a JSON object: say so, or it reads as a bad reply.
-                debugLog("ling: \(priority) ok \(ms) ms tokens=\(usage?["prompt_tokens"] ?? "?")/\(usage?["completion_tokens"] ?? "?")\(finish == "length" ? " cut at max_tokens" : "")")
+                debugLog("ling: \(priority) ok \(ms) ms tokens=\(promptTokens)/\(completionTokens) reasoning=\(reasoningTokens) finish=\(finish ?? "nil")\(finish == "length" ? " cut at max_tokens" : "")")
                 report(call, priority, at: started, queued: queued, outcome: "ok",
-                       tokens: (usage?["prompt_tokens"] as? Int ?? 0, usage?["completion_tokens"] as? Int ?? 0))
+                       tokens: (promptTokens, completionTokens))
                 if rateLimitedAt != nil { rateLimitedAt = nil }
                 observe(nil, seconds: Double(ms) / 1000, audio: audio != nil, notes: notesSide, generation: generation)
-                return trimmed
+                return ChatReport(text: trimmed, finishReason: finish, promptTokens: promptTokens,
+                                  completionTokens: completionTokens, reasoningTokens: reasoningTokens)
             } catch let failure as Failure {
                 report(call, priority, at: started, queued: queued, outcome: Self.name(failure))
                 observe(failure, audio: audio != nil, notes: notesSide, generation: generation)
@@ -769,6 +824,7 @@ final class LingClient: ObservableObject {
     static func name(_ failure: Failure) -> String {
         switch failure {
         case .http(let code): "http\(code)"
+        case .noContent: "no-content"
         default: "\(failure)"
         }
     }
@@ -1186,8 +1242,22 @@ final class LingClient: ObservableObject {
         let response: URLResponse
         do {
             (data, response) = try await session.data(for: req)
-        } catch let e as URLError where e.code == .timedOut {
-            throw Failure.timeout
+        } catch let e as URLError {
+            // `.timedOut` is URLSession's only signal that the request ran out of time, and it
+            // cannot tell "the server never answered" from "it answered but the body came too
+            // slowly": mapping it to `.timeout` is an inference, not proof. Genuinely unreachable
+            // hosts (and every other URL error) stay `.network`.
+            switch e.code {
+            case .timedOut:
+                throw Failure.timeout
+            case .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet,
+                 .dnsLookupFailed, .cannotLoadFromNetwork:
+                debugLog("ling: network error \(e.localizedDescription)")
+                throw Failure.network
+            default:
+                debugLog("ling: network error \(e.localizedDescription)")
+                throw Failure.network
+            }
         } catch {
             debugLog("ling: network error \(error.localizedDescription)")
             throw Failure.network

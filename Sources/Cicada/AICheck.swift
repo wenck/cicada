@@ -171,7 +171,7 @@ struct AICheck: Equatable {
         case .http(let code) where code == 400 || code == 404: return (step == .key ? .key : .text, step == .key ? .serverError : .noModel, code)
         case .http(let code) where code >= 500: return (step, .serverError, code)
         case .http(let code): return (step, .serverError, code)
-        case .noKey, .hijacked, .parse: return nil
+        case .noKey, .hijacked, .parse, .noContent: return nil
         }
     }
 
